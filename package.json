@@ -1,6 +1,6 @@
 {
   "name": "seedrelay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "App-neutral relay for seedkernel nodes, as a signed seedkernel bundle: signed registration, rooms and splices.",
