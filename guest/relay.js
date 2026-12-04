@@ -525,6 +525,9 @@ class FrameReader {
     return true;
   }
 
+  /** Whether a data frame's payload is still coming. */
+  get inData() { return this.left > 0 && this.control === null; }
+
   /** What the first two bytes decide, checked before waiting for the rest. */
   checkStart() {
     const b0 = this.head[0], b1 = this.head[1], opcode = b0 & 0x0f, control = opcode >= 8;
@@ -956,7 +959,7 @@ class SpliceEnd {
     this.role = role;
     this.far = null;           // the other end, once joined
     this.linked = false;       // joined, and the far end has not closed
-    this.mid = false;          // a frame forwarded to this socket is partly written
+    this.mid = false;          // a frame forwarded to this socket is partly written, or parsed and not yet
     this.alive = true;         // cleared each heartbeat, set on pong or on anything sent
     this.holds = 0;
     this.metered = false;      // held until its address's budget recovers
@@ -967,11 +970,15 @@ class SpliceEnd {
     this.reader = new FrameReader(this, SPLICE_FRAMES);
     spliceSockets++;
     this.hold(); // until joined
+    // The socket's own before it is attached: attaching may join the splice, and what came
+    // with the upgrade may end both sockets then and there, which only its conn undoes.
+    entry.conn = this;
     splice.attach(this);
   }
 
   /** Joined: what came with the upgrade goes first, and the socket is read once it has. */
   link(far) {
+    if (this.entry.closed) return; // the far end's early bytes ended both
     this.far = far;
     this.linked = true;
     const early = this.early;
@@ -1008,6 +1015,10 @@ class SpliceEnd {
       if (parts[i].key) parts[i] = await unmask(parts[i].piece, parts[i].key);
     }
     if (parts.length > 0) this.forward(concatBytes(parts));
+    // Only now is the far end's wire where the parse left it. Until then it stays marked
+    // mid-frame, since its heartbeat, a pong or a goodbye may be written while the pieces
+    // above are unmasked, and must not land inside the frame they belong to.
+    this.far.mid = this.reader.inData;
     if (this.ending) { endSoon(this.entry); endSoon(this.far.entry); return; }
     if (!ok) { this.kill(); return; }
     this.meter(chunk.length);
@@ -1063,21 +1074,23 @@ class SpliceEnd {
     this.release();
   }
 
+  /** A frame starts: the far end is mid-frame from now until `take` has written it whole. */
   head(b0, len) {
     this.out.push(frameHead(b0, len));
-    this.far.mid = len > 0;
+    if (len > 0) this.far.mid = true;
   }
 
   data(piece, key) { this.out.push({ piece, key }); }
-  end() { this.far.mid = false; }
+  end() {}
 
   // Control frames stay on the hop: a ping is answered, a close ends both ends once
-  // forwarded.
+  // forwarded. A control frame never comes inside a data frame, so a close goes out
+  // between whole frames, after what came before it.
   control(opcode, payload) {
     if (opcode === 0x9) {
       if (!this.mid) write(this.entry, encodeFrame(0xA, payload));
     } else if (opcode === 0x8) {
-      if (!this.far.mid) this.out.push(encodeFrame(0x8, payload));
+      this.out.push(encodeFrame(0x8, payload));
       this.ending = true;
       return false;
     }
@@ -1302,7 +1315,7 @@ async function upgrade(entry, req, head) {
     if (!(await accept(entry, key))) return;
     // The splice may have expired, or the end been taken, while the accept was made.
     if (waiting.splice.over || waiting.splice.ends[waiting.role]) { destroy(entry); return; }
-    entry.conn = new SpliceEnd(entry, addr, waiting.splice, waiting.role, head);
+    new SpliceEnd(entry, addr, waiting.splice, waiting.role, head);
     return;
   }
 

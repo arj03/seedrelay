@@ -447,6 +447,28 @@ test("one end closing ends the other, and an unjoined call expires", async () =>
   assert.equal(status(await f.join({ path: splicePath(t2.toString("hex")) })), 404, "the call expired unjoined");
 });
 
+test("a splice that ends with its upgrade gives back its sockets and its call", async () => {
+  const early = { close: frame(8, Buffer.from([3, 232])), invalid: Buffer.from([0x82, 0]) };
+  for (const [kind, head] of Object.entries(early)) {
+    for (const late of ["callee", "caller"]) {
+      const f = await fixture(["--max-conns", "8"]), a = await f.member(), b = await f.member();
+      // Eight splices to one key, past the 7 splice sockets 7/8 of 8 leaves, each ended by
+      // what one end sent with its upgrade: the end that joins it, or the one waiting.
+      for (let i = 0; i < 8; i++) {
+        const ticket = randomBytes(16);
+        await a.send(call(b.id.pk, ticket));
+        const paths = { caller: splicePath(ticket.toString("hex")), callee: splicePath(calleeTicket(b)) };
+        const first = late === "callee" ? "caller" : "callee";
+        const s1 = await f.join({ path: paths[first], head: late === "callee" ? undefined : head });
+        const s2 = await f.join({ path: paths[late], head: late === "callee" ? head : undefined });
+        assert.equal(s1.closed && s2.closed, true, `${kind} from the ${late === "callee" ? "joining" : "waiting"} end, splice ${i}`);
+      }
+      const [sa, sb] = await f.splice(a, b);
+      assert.equal(sa.closed || sb.closed, false, `${kind}, ${late}: the splices that ended are given back`);
+    }
+  }
+});
+
 test("calls are charged to the caller's address: a room's worth waiting, eight splices to a key", async () => {
   const f = await fixture(), a = await f.member(), b = await f.member();
   const rings = () => ofType(b, 0x05).length;
@@ -629,6 +651,21 @@ test("splices hold lengths to their shortest encoding too", async () => {
     await sa.data(bytes);
     assert.equal(sa.destroyed && sb.destroyed, true, bytes.toString("hex"));
   }
+});
+
+test("a splice end is not pinged inside a frame whose rest is still being unmasked", async () => {
+  const f = await fixture(), [sa, sb] = await f.splice(await f.member(), await f.member());
+  const payload = randomBytes(1000), bytes = frame(2, payload);
+  await sa.data(bytes.subarray(0, 500));
+  await f.advance(29_999); // the clock starts at 0, so the first heartbeat is 1 ms away
+  // The rest is parsed and waits on the ws module while the heartbeat comes due.
+  await Promise.all([sa.data(bytes.subarray(500)), f.advance(1)]);
+  const got = serverFrames(sb);
+  assert.deepEqual(got[0].payload, payload, "the frame arrives whole");
+  assert.equal(got.length, 1, "and nothing was written inside it");
+  await sa.data(frame(10)); // the sender answers the ping it was sent
+  await f.beat();
+  assert.equal(serverFrames(sb).at(-1).opcode, 9, "the next heartbeat pings it");
 });
 
 test("pong, announcement and heartbeat writes respect the backlog cap", async () => {
