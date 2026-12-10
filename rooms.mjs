@@ -12,8 +12,9 @@ const ROOM_SECRET_TAG = utf8("seedrelay-room-secret-v1\0");
 const ROOM_PROOF_TAG = utf8("seedrelay-room-proof-v1\0");
 const T_JOIN = 0x02, T_LEAVE = 0x03, T_MEMBERS = 0x02, T_JOINED = 0x03, T_LEFT = 0x04, T_REFUSED = 0x07;
 const ID_LEN = 32, PK_LEN = 32;
-/** What `send` carries: `[0]` and `[room id 32][proof 32]` per room, at most a link's 16. */
-const T_PROOFS = 0x00, PROOF_LEN = ID_LEN + 32, MAX_ROOMS = 16;
+/** What `send` carries: `[0]` for an ask or `[1]` for an answer, then
+ *  `[room id 32][proof 32]` per room, at most a link's 16. */
+const T_ASK = 0x00, T_ANSWER = 0x01, PROOF_LEN = ID_LEN + 32, MAX_ROOMS = 16;
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const fromHex = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
 const message = (type, id) => {
@@ -78,17 +79,20 @@ export async function checkRoomProof(name, prover, verifier, proof) {
  *
  *  Given `me`, this node's key in hex, and `send(keyHex, bytes)`, which carries bytes to a
  *  linked peer on a protocol of the app's own, it has linked keys prove rooms to each other
- *  (`roomProof`): each room the relay says they share, once a link, again when the peer
- *  joins again, and in answer to a proof not yet answered. Hand it what a peer sends that
- *  way (`fromPeer`). `onMate(room, keyHex, present)` hears the room-mates, the keys the
- *  relay lists that have proved the room's name. */
+ *  (`roomProof`): it asks a peer for each room the relay says they share, with its own
+ *  proof, once a link and again when the peer joins again, and answers every ask with its
+ *  proof of each room the asker proved. So a peer that lost a proof where this node could
+ *  not see, leaving and joining while this node was away from the relay, or restarting
+ *  before its old seat went, gets it back by asking. Hand it what a peer sends that way
+ *  (`fromPeer`). `onMate(room, keyHex, present)` hears the room-mates, the keys the relay
+ *  lists that have proved the room's name. */
 export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefused = () => {} }) {
   const wanted = new Map();  // room id to its name
   const heard = new Map();   // room id to the keys heard in it, for rooms asked for
   const proven = new Map();  // room id to the keys that proved its name to this node
   const mates = new Map();   // room id to the keys both heard and proven
   const linked = new Set();  // the keys the transport says are linked
-  const sent = new Map();    // linked key to the room ids proved to it on this link
+  const sent = new Map();    // linked key to the room ids asked of it on this link
   const ask = (id) => {
     if (!heard.has(id)) for (const m of [heard, proven, mates]) m.set(id, new Set());
     return tell(message(T_JOIN, id));
@@ -107,18 +111,22 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
     if (is) mates.get(id).add(key); else mates.get(id).delete(key);
     onMate(wanted.get(id), key, is);
   };
-  /** Prove to `key`, if linked, each room it is heard in or proved, not proved to it on
-   *  this link. One that does not arrive is not sent again on this link. */
+  /** Send `key` this node's proofs of rooms `ids`, as an ask or an answer (`type`). */
+  const sendProofs = (key, type, ids) => {
+    if (!send || ids.length === 0) return;
+    void Promise.all(ids.map(async (id) => [...fromHex(id), ...(await roomProof(wanted.get(id), me, key))]))
+      .then((proofs) => send(key, Uint8Array.from([type, ...proofs.flat()])))
+      .catch(() => {});
+  };
+  /** Ask `key`, if linked, for each room it is heard in, not asked on this link. One that
+   *  does not arrive is not asked again on this link. */
   const prove = (key) => {
     if (!send || !linked.has(key)) return;
     if (!sent.has(key)) sent.set(key, new Set());
     const done = sent.get(key);
-    const due = [...heard.keys()].filter((id) => !done.has(id) && (heard.get(id).has(key) || proven.get(id).has(key)));
-    if (due.length === 0) return;
+    const due = [...heard.keys()].filter((id) => !done.has(id) && heard.get(id).has(key));
     for (const id of due) done.add(id);
-    void Promise.all(due.map(async (id) => [...fromHex(id), ...(await roomProof(wanted.get(id), me, key))]))
-      .then((proofs) => send(key, Uint8Array.from([T_PROOFS, ...proofs.flat()])))
-      .catch(() => {});
+    sendProofs(key, T_ASK, due);
   };
 
   return {
@@ -146,7 +154,7 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
         registered = s[1] === 1;
         linked.clear();
         for (let off = 2; off + PK_LEN + 1 <= s.length; off += PK_LEN + 1) linked.add(hex(s.subarray(off, off + PK_LEN)));
-        // A link that went takes what was proved on it: the next is proved to afresh.
+        // A link that went takes what was asked on it: the next is asked afresh.
         for (const key of [...sent.keys()]) if (!linked.has(key)) sent.delete(key);
         for (const key of linked) prove(key);
         return;
@@ -171,7 +179,7 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
           keys.add(key);
           onMember(wanted.get(id), key, true);
           settle(id, key);
-          // A joiner may have left and come back, and so lost what was proved to it.
+          // A joiner may have left and come back, and so lost what it was sent.
           sent.get(key)?.delete(id);
           prove(key);
         }
@@ -184,19 +192,25 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
       }
     },
     /** Bytes `from` (hex) sent this node through `send`'s protocol. Answers whether they
-     *  are this client's, proofs, which it checks and answers. */
+     *  are this client's: an ask, which it checks and answers, or an answer, which it
+     *  checks. An answer is never answered, so two clients cannot keep each other asking. */
     fromPeer(from, bytes) {
-      if (bytes[0] !== T_PROOFS || bytes.length < 1 + PROOF_LEN || (bytes.length - 1) % PROOF_LEN !== 0) return false;
+      const type = bytes[0];
+      if ((type !== T_ASK && type !== T_ANSWER) || bytes.length < 1 + PROOF_LEN || (bytes.length - 1) % PROOF_LEN !== 0) return false;
       void (async () => {
+        const proved = [];
         for (let off = 1; off < bytes.length && off <= MAX_ROOMS * PROOF_LEN; off += PROOF_LEN) {
           const id = hex(bytes.subarray(off, off + ID_LEN)), keys = proven.get(id);
-          if (!keys || keys.has(from)) continue;
-          if (!(await checkRoomProof(wanted.get(id), from, me, bytes.subarray(off + ID_LEN, off + PROOF_LEN)))) continue;
-          if (proven.get(id) !== keys) continue; // left meanwhile
-          keys.add(from);
-          settle(id, from);
+          if (!keys) continue;
+          if (!keys.has(from)) {
+            if (!(await checkRoomProof(wanted.get(id), from, me, bytes.subarray(off + ID_LEN, off + PROOF_LEN)))) continue;
+            if (proven.get(id) !== keys) continue; // left meanwhile
+            keys.add(from);
+            settle(id, from);
+          }
+          proved.push(id);
         }
-        prove(from);
+        if (type === T_ASK) sendProofs(from, T_ANSWER, proved);
       })().catch(() => {});
       return true;
     },

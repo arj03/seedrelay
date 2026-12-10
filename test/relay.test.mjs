@@ -941,6 +941,8 @@ test("the room client counts a key a room-mate once it proves the room's name, a
   }
   await sleep(50);
   assert.equal(a.mates.has(`secret-room ${p.me}`), false, "a proof of another name, or for another key, is none");
+  const answered = sent.some(([from, to, bytes]) => from === a.me && to === p.me && bytes[0] === 1 && Buffer.from(bytes).indexOf(id) >= 1);
+  assert.equal(answered, false, "and an ask with one draws no answer");
   assert.equal(a.c.fromPeer(p.me, Buffer.from('{"peer":true}')), false, "bytes not the client's are left to the app");
 
   await unseat(a, "secret-room", b.me);
@@ -949,29 +951,51 @@ test("the room client counts a key a room-mate once it proves the room's name, a
   assert.equal([...a.mates].some((m) => m.startsWith("global ")), false, "and every room-mate of a room left");
 });
 
-test("the room client proves a room once a link, again on a new link or a join, and answers a proof", async () => {
+test("the room client asks for a room once a link, again on a new link or a join, and answers every ask", async () => {
   const { nodes: [a, b], sent } = roomNodes(2);
   for (const n of [a, b]) await n.c.join("room");
-  const from = (x, y) => sent.filter(([f, t]) => f === x.me && t === y.me).length;
+  const ASK = 0, ANSWER = 1;
+  const from = (x, y, type) => sent.filter(([f, t, bytes]) => f === x.me && t === y.me && bytes[0] === type).length;
   link(a, b.me); link(b, a.me);
-  // Only a hears from the relay that b is in the room; b answers its proof all the same.
+  // Only a hears from the relay that b is in the room; b answers its ask all the same.
   await seat(a, "room", b.me);
-  await waitFor(() => from(b, a) === 1);
+  await waitFor(() => a.mates.has(`room ${b.me}`));
+  assert.deepEqual([from(a, b, ASK), from(b, a, ANSWER), from(b, a, ASK)], [1, 1, 0]);
+  // b hears it too, and asks, since a may have lost what b sent; a answers, and that is all.
   await seat(b, "room", a.me);
   assert.equal(b.mates.has(`room ${a.me}`), true, "a proved already");
-  await waitFor(() => a.mates.has(`room ${b.me}`));
+  await waitFor(() => from(a, b, ANSWER) === 1);
   link(a, b.me);
   await sleep(50);
-  assert.equal(from(a, b), 1, "a status with the same link sends nothing");
-  // b leaves and comes back while the link stays up: it is proved to again, and is a
+  assert.equal(from(b, a, ANSWER), 1, "an answer is not answered");
+  assert.equal(from(a, b, ASK), 1, "a status with the same link asks nothing");
+  // b leaves and comes back while the link stays up: it is asked again, and is a
   // room-mate again without proving anew.
   await unseat(a, "room", b.me);
   await seat(a, "room", b.me);
   assert.equal(a.mates.has(`room ${b.me}`), true);
-  await waitFor(() => from(a, b) === 2);
-  // The link goes, and the next is proved to afresh.
+  await waitFor(() => from(a, b, ASK) === 2);
+  // The link goes, and the next is asked afresh.
   link(a); link(a, b.me);
-  await waitFor(() => from(a, b) === 3);
+  await waitFor(() => from(a, b, ASK) === 3);
+});
+
+test("the room client answers every ask, so a peer that lost its proofs unseen gets them back", async () => {
+  const { nodes: [a, b] } = roomNodes(2);
+  for (const n of [a, b]) await n.c.join("room");
+  link(a, b.me); link(b, a.me);
+  await seat(a, "room", b.me); await seat(b, "room", a.me);
+  await waitFor(() => a.mates.has(`room ${b.me}`) && b.mates.has(`room ${a.me}`));
+  // a redials its relay, which drops its seat, while b leaves the room and joins it again:
+  // a never hears b go, so it has nothing to send b again, and b has lost a's proof.
+  a.c.status(Buffer.concat([Buffer.of(0, 2), Buffer.from(b.me, "hex"), Buffer.of(0)]));
+  await unseat(b, "room", a.me);
+  await b.c.leave("room");
+  await b.c.join("room");
+  link(a, b.me);
+  await seat(b, "room", a.me);
+  await waitFor(() => b.mates.has(`room ${a.me}`));
+  assert.equal(a.mates.has(`room ${b.me}`), true);
 });
 
 test("the room client sends a peer that does not take proofs one a link, and without send, none", async () => {

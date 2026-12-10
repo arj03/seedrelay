@@ -88,10 +88,11 @@ Accounting starts at TCP, before headers arrive: a direct client counts against 
 per-address cap at once, while a proxy's connections share only the global cap until each
 client's headers name it.
 
-Over plain `ws://` an observer sees the room ids a node joins, the rooms' keys and who
-calls whom, though splice traffic stays encrypted end to end. With an id, it can join
-the room wherever it can register. A node dialing `ws://relay.example` registers just as
-one dialing `wss://relay.example` does.
+Over plain `ws://` an observer sees which addresses use the relay, and when splice
+sockets open, so it may pair the two ends of a splice, but no key or room id: a relay
+link is a seedkernel channel, so its records are encrypted, and splice traffic is
+encrypted end to end. A node dialing `ws://relay.example` registers just as one dialing
+`wss://relay.example` does.
 
 ## Limits
 

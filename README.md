@@ -121,12 +121,12 @@ for a private room. The transport redials a relay that drops, and the room clien
 its rooms again.
 
 **A member is only the relay's word.** The relay, or anyone who has the room's id and can
-register there (an observer of plain `ws://` sees ids), can seat a key of its own in the
-room. The room's secret keeps that key from linking to you, but a node has one link per
-peer, and a key linked to you another way (a public room you share, or a contact) never
-had to show it. So `onMember` names keys to dial, and `onMate` the room-mates: keys
-that proved the room's name (`roomProof`). The client sends and checks the proofs
-itself, given your key and a way to reach a linked peer on a protocol of your own:
+register there, can seat a key of its own in the room. The room's secret keeps that key
+from linking to you, but a node has one link per peer, and a key linked to you another
+way (a public room you share, or a contact) never had to show it. So `onMember` names
+keys to dial, and `onMate` the room-mates: keys that proved the room's name
+(`roomProof`). The client sends and checks the proofs itself, given your key and a way
+to reach a linked peer on a protocol of your own:
 
 ```js
 rooms = roomClient({
