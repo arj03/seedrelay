@@ -122,19 +122,21 @@ its rooms again.
 
 **A member is only the relay's word.** The relay, or anyone who has the room's id and can
 register there (an observer of plain `ws://` sees ids), can seat a key of its own in the
-room. The room's
-secret keeps that key from linking to you, but a node has one link per peer, and a key
-linked to you another way (a public room you share, or a contact) never had to show it.
-So treat a key the room client names as one to dial, and count it a room-mate only once
-it proves the name. Once linked, send each peer a proof for every room the relay says
-you share, on a protocol of your own, naming the room by its `roomId` and never its name:
+room. The room's secret keeps that key from linking to you, but a node has one link per
+peer, and a key linked to you another way (a public room you share, or a contact) never
+had to show it. So `onMember` names keys to dial, and `onMate` the room-mates: keys
+that proved the room's name (`roomProof`). The client sends and checks the proofs
+itself, given your key and a way to reach a linked peer on a protocol of your own:
 
 ```js
-import { checkRoomProof, roomId, roomProof } from "seedrelay/rooms";
-
-send(key, await roomId(name), await roomProof(name, me, key));     // me, key: hex
-// and on a proof from `key` for a room of yours:
-if (await checkRoomProof(name, key, me, proof)) mates.add(key);
+rooms = roomClient({
+  me,                                   // this node's key, hex
+  send: (key, bytes) => sendToPeer(key, bytes),
+  onMate: (room, key, present) => { /* a room-mate came or went */ },
+  // tell and onMember as above
+});
+// and what a peer sends on that protocol:
+onPeerBytes = (key, bytes) => rooms.fromPeer(key, bytes);
 ```
 
 ## Running on Node
