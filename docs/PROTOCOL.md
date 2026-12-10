@@ -58,9 +58,14 @@ A tell carries rooms, which the node's transport passes to and from the app unre
   holding more than 64 KiB unread pauses its sender until it is down to 16 KiB, and one that
   doesn't drain for 2 minutes ends the splice.
 
-**A room id is a bearer credential** for learning which keys are in it. Room ids travel
-inside records, never in a URL, and the relay never logs them, keys or request paths.
-Reaching a key needs no room; the callee's contact secret gates it.
+**A room id is a bearer credential** for learning which keys are in it, and for adding
+one. Room ids travel inside records, never in a URL, and the relay never logs them, keys
+or request paths. Reaching a key needs no room; the callee's contact secret gates it.
+
+**Members are the relay's word.** Nothing on the wire proves a key knows the room's name,
+so the relay, or anyone with the id who can register there, can seat a key of its own.
+`rooms.mjs` has apps prove the name to each other over their own links (`roomProof`)
+before they count a key as a room-mate.
 
 ## Origins
 
@@ -84,8 +89,9 @@ per-address cap at once, while a proxy's connections share only the global cap u
 client's headers name it.
 
 Over plain `ws://` an observer sees the room ids a node joins, the rooms' keys and who
-calls whom, though splice traffic stays encrypted end to end. A node dialing
-`ws://relay.example` registers just as one dialing `wss://relay.example` does.
+calls whom, though splice traffic stays encrypted end to end. With an id, it can join
+the room wherever it can register. A node dialing `ws://relay.example` registers just as
+one dialing `wss://relay.example` does.
 
 ## Limits
 

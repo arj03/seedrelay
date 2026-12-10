@@ -3,10 +3,13 @@
 // travel on the node's own relay link, inside its records, as tells: the transport's
 // `tell` op hands a message to the home relay unread, and the relay's come back in the
 // transport's status after a first byte of 1. Rooms are discovery only; the transport
-// knows nothing of them. Browser and Node alike: it needs WebCrypto's SHA-256.
+// knows nothing of them. Who is in a room is the relay's word, and a key is a room-mate
+// only once it proves the room's name (`roomProof`). Browser and Node alike: it needs
+// WebCrypto's SHA-256 and HMAC.
 const utf8 = (s) => new TextEncoder().encode(s);
 const ROOM_TAG = utf8("seedrelay-room-v1\0");
 const ROOM_SECRET_TAG = utf8("seedrelay-room-secret-v1\0");
+const ROOM_PROOF_TAG = utf8("seedrelay-room-proof-v1\0");
 const T_JOIN = 0x02, T_LEAVE = 0x03, T_MEMBERS = 0x02, T_JOINED = 0x03, T_LEFT = 0x04, T_REFUSED = 0x07;
 const ID_LEN = 32, PK_LEN = 32;
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -27,20 +30,47 @@ export async function roomId(name) {
 }
 
 /** A room's secret, 32 bytes: SHA-256 of its name under a tag of its own, so the relay,
- *  which sees only the id, cannot derive it. Everyone who knows the name holds it, which is
- *  who the room admits: a node hands it to its transport's `secrets`, so room-mates are
- *  answered, and dials them under it (`addr`). A guessable name is a public room, and its
- *  secret gates nothing. */
+ *  which sees only the id, cannot derive it. Everyone who knows the name holds it: a node
+ *  hands it to its transport's `secrets`, so room-mates are answered, and dials them under
+ *  it (`addr`). It gates the link and no more. A link is one per peer however it opened,
+ *  so a peer linked another way, through another room or as a contact, was never asked
+ *  for this one; `roomProof` asks. A guessable name is a public room, and its secret gates
+ *  nothing. */
 export async function roomSecret(name) {
   return sha256(ROOM_SECRET_TAG, name);
+}
+
+const proofKey = async (name) =>
+  crypto.subtle.importKey("raw", await roomSecret(name), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+const keyBytes = (key) => {
+  if (!/^[0-9a-fA-F]{64}$/.test(key)) throw new TypeError("a key is 64 hex characters");
+  return fromHex(key);
+};
+const proofMessage = (prover, verifier) => new Uint8Array([...ROOM_PROOF_TAG, ...keyBytes(prover), ...keyBytes(verifier)]);
+
+/** That `prover` knows room `name`, for `verifier` alone, 32 bytes: HMAC-SHA-256 under the
+ *  room's secret of both keys (hex), the prover's first. The relay, or anyone who has only
+ *  the room's id, can seat a key in the room but cannot make this. A node sends it to
+ *  each peer the relay says it shares the room with, over their link, which only that peer
+ *  reads, and takes the peer as a room-mate only once the peer's own checks out
+ *  (`checkRoomProof`). The order of the keys is what keeps a peer from handing a node its
+ *  own proof back. */
+export async function roomProof(name, prover, verifier) {
+  return new Uint8Array(await crypto.subtle.sign("HMAC", await proofKey(name), proofMessage(prover, verifier)));
+}
+
+/** Whether `proof` is `roomProof(name, prover, verifier)`, compared in constant time. */
+export async function checkRoomProof(name, prover, verifier, proof) {
+  return crypto.subtle.verify("HMAC", await proofKey(name), proof, proofMessage(prover, verifier));
 }
 
 /** Rooms on the node's home relay. `tell(bytes)` hands one message to the transport's
  *  `tell` op and resolves to whether it went; feed `status` every status the transport
  *  says (`onStatus`): it reads what the relay told the node, and asks for every room again
  *  each time the node registers on its relay again, since a relay forgets the seats of a
- *  link that went. `onMember(room, keyHex, present)` hears each key as it comes and goes,
- *  and `onRefused(room)` a room the relay had no seat for, which is then left. Who is in a
+ *  link that went. `onMember(room, keyHex, present)` hears each key as the relay says it
+ *  comes and goes: a key to dial and ask for its `roomProof`, not yet a room-mate. And
+ *  `onRefused(room)` hears a room the relay had no seat for, which is then left. Who is in a
  *  room stays as last heard while the relay is away: the keys have not gone anywhere, and
  *  one that has is heard leaving once the room is joined again. */
 export function roomClient({ tell, onMember, onRefused = () => {} }) {

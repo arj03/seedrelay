@@ -120,6 +120,23 @@ name, so anyone who knows the name can join and reach its members. Use a long ra
 for a private room. The transport redials a relay that drops, and the room client joins
 its rooms again.
 
+**A member is only the relay's word.** The relay, or anyone who has the room's id and can
+register there (an observer of plain `ws://` sees ids), can seat a key of its own in the
+room. The room's
+secret keeps that key from linking to you, but a node has one link per peer, and a key
+linked to you another way (a public room you share, or a contact) never had to show it.
+So treat a key the room client names as one to dial, and count it a room-mate only once
+it proves the name. Once linked, send each peer a proof for every room the relay says
+you share, on a protocol of your own, naming the room by its `roomId` and never its name:
+
+```js
+import { checkRoomProof, roomId, roomProof } from "seedrelay/rooms";
+
+send(key, await roomId(name), await roomProof(name, me, key));     // me, key: hex
+// and on a proof from `key` for a room of yours:
+if (await checkRoomProof(name, key, me, proof)) mates.add(key);
+```
+
 ## Running on Node
 
 The repo also runs `relay.skb` in a Node process, for developing the relay and for apps

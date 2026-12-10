@@ -12,7 +12,7 @@ import { nodeChannels } from "seedkernel-wasm/shell-node";
 import { transportBundleBytes } from "seedkernel-wasm/transport-bundle";
 import { OpArgs } from "seedkernel-wasm/op-frame";
 import { parseOptions } from "../relay.mjs";
-import { roomClient } from "../rooms.mjs";
+import { checkRoomProof, roomClient, roomProof } from "../rooms.mjs";
 import { relayRealm } from "./harness.mjs";
 import { identity, relayLink, sodium } from "./channel.mjs";
 
@@ -878,6 +878,20 @@ function roomsOn(n, onMember) {
   n.onStatus = (s) => client.status(s);
   return client;
 }
+
+test("a room proof holds for its room, its prover and its verifier only, in that order", async () => {
+  const a = randomBytes(32).toString("hex"), b = randomBytes(32).toString("hex"), c = randomBytes(32).toString("hex");
+  const proof = await roomProof("room", a, b);
+  assert.equal(proof.length, 32);
+  assert.deepEqual(proof, await roomProof("room", a, b), "a proof is the same each time");
+  assert.equal(await checkRoomProof("room", a, b, proof), true);
+  assert.equal(await checkRoomProof("room", a, b, proof.subarray(1)), false, "a short proof");
+  assert.equal(await checkRoomProof("other", a, b, proof), false, "another room");
+  assert.equal(await checkRoomProof("room", b, a, proof), false, "handed back to its prover");
+  assert.equal(await checkRoomProof("room", a, c, proof), false, "passed on to a third key");
+  assert.equal(await checkRoomProof("room", a.toUpperCase(), b, proof), true, "keys in either case");
+  await assert.rejects(roomProof("room", a.slice(2), b), TypeError, "a key that is not 32 bytes");
+});
 
 test("real sockets: nodes register, meet in a room and link through a running relay", { timeout: 30000 }, async (t) => {
   const { output, url } = await startRelay(t, ["--stun", "0"], {}, /STUN on udp port/);
