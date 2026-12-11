@@ -58,6 +58,7 @@ async function fixture(args = []) {
     if (!w3) return false;
     s.ch = ch;
     s.opened = [];
+    s.read = 0;
     s.sent.push(w3);
     /** One record to the relay, kept in `sent` as it crossed. */
     s.send = (pt) => {
@@ -124,13 +125,14 @@ const serverFrames = (sock) => parseFrames(Buffer.concat(sock.writes.slice(1))).
 const status = (sock) => Number(/^HTTP\/1\.1 (\d+)/.exec(sock.writes[0]?.toString() ?? "")?.[1]);
 const binary = (sock) => serverFrames(sock).filter((f) => f.opcode === 2).map((f) => f.payload);
 /** What the relay sent: on a registered relay link its records, each opened once and a
- *  tell as the message inside it (rooms' types are none of the relay wire's); on any other
- *  socket the binary payloads. */
+ *  tell as the message inside it (rooms' types are none of the relay wire's), less the
+ *  channel's keepalives; on any other socket the binary payloads. */
 function typed(sock) {
   if (!sock.ch) return binary(sock);
   const frames = binary(sock).slice(1);
-  for (let i = sock.opened.length; i < frames.length; i++) {
-    const r = sock.ch.open(frames[i]);
+  for (; sock.read < frames.length; sock.read++) {
+    const r = sock.ch.open(frames[sock.read]);
+    if (r && r.length === 1 && (r[0] === 0xff || r[0] === 0xfe)) continue;
     sock.opened.push(r && r[0] === 0x08 ? r.subarray(1) : r);
   }
   return sock.opened;

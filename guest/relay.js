@@ -406,7 +406,8 @@ const TICKET_LEN = 16, ROOM_LEN = 32;
 // public network's root, with this relay's identity and no peer lint, and its accepts take
 // the relay's contact secrets (`acceptSecrets`). Its deadlines
 // are the relay's handshake deadline, and an authenticated link never idles out: the
-// heartbeat reaps a dead one.
+// heartbeat reaps a dead one, so the link's keepalive asks once, as it authenticates, and
+// then only answers a node's asks.
 const ZERO32 = new Uint8Array(32);
 const networkKey = ZERO32, admitPeers = null;
 const ownPk = fromHex(HOST.identity);
@@ -417,6 +418,7 @@ const ownPk = fromHex(HOST.identity);
 const maxFrameBytes = Math.max(MAX_CONTROL_PAYLOAD, 2 + ROOM_LEN + PK_LEN * limits.maxPerRoom + TAG_LEN);
 const maxOutboundQueueBytes = MAX_SOCKET_BACKLOG, maxOutboundQueueSlices = 4096, maxPreAuthQueueSlices = 64;
 const handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, unverifiedTimeoutMs = HANDSHAKE_TIMEOUT_MS, linkIdleTimeoutMs = 0;
+const linkKeepaliveMs = 0;
 /** Records per direction between ratchets: a node's relay links use the same, fixed. */
 const rekeyAfterFrames = 1 << 24;
 /** A link deadline `ms` from now, with a wake to see it. */
