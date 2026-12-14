@@ -32,13 +32,15 @@ function wsModule(req) {
 
 /** One socket as the relay sees it, and what the test does to it. `backlog` is what its
  *  reader has not yet taken: a reader keeping up takes each write at once, and one behind
- *  holds it too. `full` is a reader that has stopped well behind. */
+ *  holds it too. `full` is a reader that has stopped well behind. A `halfOpen` client
+ *  keeps its side open once the relay ends the socket, which lingers until `finish`. */
 class Link {
   writes = [];
   closed = false;
   destroyed = false;
   ended = false;
   paused = false;
+  halfOpen = false;
   backlog = 0;
   constructor(relay, linkId) { this.relay = relay; this.linkId = linkId; }
   set full(on) { this.backlog = on ? 128 * 1024 : 0; }
@@ -46,6 +48,10 @@ class Link {
   data(bytes) { return this.relay.event(new OpArgs("linkBytes").u32(this.linkId).blob(bytes)); }
   /** The reader catches up. */
   drain() { this.backlog = 0; }
+  /** A socket the relay ended goes: the client closed its side, or the linger ran out. */
+  finish() {
+    return this.relay.event(new OpArgs("linkClosed").u32(this.linkId));
+  }
   /** The client goes. */
   destroy() {
     if (this.closed) return settle();
@@ -80,7 +86,8 @@ export async function relayRealm(args = []) {
       if (link && !link.closed) {
         link.closed = true;
         if (a[4] === 1) link.ended = true; else link.destroyed = true;
-        queueMicrotask(() => relay.event(new OpArgs("linkClosed").u32(link.linkId)));
+        // An ended socket is gone once its client closes its side too.
+        if (!link.ended || !link.halfOpen) queueMicrotask(() => link.finish());
       }
       return answer([]);
     },

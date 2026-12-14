@@ -768,6 +768,21 @@ test("TCP caps cover incomplete handshakes and release slots on close", async ()
   assert.equal(third.closed, false);
 });
 
+test("a socket ended gracefully keeps its slot until it is gone, so a half-open client cannot pile them up", async () => {
+  const f = await fixture(["--max-conns", "2", "--max-per-ip", "1"]);
+  const plain = await f.tcp("192.0.2.1");
+  plain.halfOpen = true;
+  await plain.data(Buffer.from("GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n"));
+  assert.equal(status(plain), 426);
+  assert.equal(plain.ended, true);
+  assert.equal((await f.tcp("192.0.2.1")).destroyed, true, "its address still has its share");
+  const other = await f.tcp("192.0.2.2");
+  assert.equal(other.closed, false);
+  assert.equal((await f.tcp("192.0.2.3")).destroyed, true, "the relay is still full");
+  await plain.finish();
+  assert.equal((await f.tcp("192.0.2.1")).closed, false);
+});
+
 test("frame and input byte floods disconnect their sender", async () => {
   const f = await fixture(), s = await f.join();
   await s.data(Buffer.concat(Array.from({ length: 257 }, () => frame(10))));

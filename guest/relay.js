@@ -57,7 +57,7 @@ function linkSend(id, bytes) {
   return host.call(N_SEND, concatBytes([u32(id), bytes])).then((r) => readU32(r, 0), () => 0);
 }
 function linkPause(id, paused) { void host.call(N_PAUSE, concatBytes([u32(id), of(paused ? 1 : 0)])).catch(() => {}); }
-function linkClose(id, graceful) { void host.call(N_CLOSE, concatBytes([u32(id), of(graceful ? 1 : 0)])).catch(() => {}); }
+function linkClose(id, graceful, refused = () => {}) { void host.call(N_CLOSE, concatBytes([u32(id), of(graceful ? 1 : 0)])).catch(refused); }
 /** One line for the operator: the host prints a status that starts with a printable byte
  *  as it is. Never a key, a room or anything a client sent. */
 function log(line) { void host.call(N_STATUS, utf8Encode(line)).catch(() => {}); }
@@ -426,7 +426,7 @@ function dueIn(ms) {
   later(ms, () => {
     const t = now();
     for (const entry of conns.values()) {
-      if (entry.conn instanceof ControlConn) entry.conn.link.onWake(t);
+      if (!entry.closed && entry.conn instanceof ControlConn) entry.conn.link.onWake(t);
     }
   });
   return now() + ms;
@@ -587,22 +587,28 @@ function write(entry, bytes) {
   void linkSend(entry.id, bytes).then((backlog) => { if (backlog > MAX_SOCKET_BACKLOG) destroy(entry); });
 }
 
-/** A socket is done: tell the host, and forget it now. */
+/** A socket is done: tell the host, and forget it. One ended gracefully lingers at the
+ *  host while what is queued flushes, so it keeps its place under the caps until the host
+ *  says it is gone (`linkClosed`): otherwise a peer that never closes its side holds
+ *  sockets past them. */
 function shut(entry, graceful) {
   if (entry.closed) return;
-  linkClose(entry.id, graceful);
-  gone(entry);
+  linkClose(entry.id, graceful, () => gone(entry));
+  gone(entry, graceful);
 }
 const destroy = (entry) => shut(entry, false);
 /** End a socket gracefully, so what is queued for it still goes out. */
 const endSoon = (entry) => shut(entry, true);
 
-function gone(entry) {
+/** A socket takes no more bytes; one `lingering` still counts under the caps. */
+function gone(entry, lingering = false) {
+  if (!lingering) {
+    conns.delete(entry.id);
+    bill(entry, null);
+  }
   if (entry.closed) return;
   entry.closed = true;
   cancel(entry.timer);
-  conns.delete(entry.id);
-  bill(entry, null);
   entry.conn?.onClose();
 }
 
@@ -1151,7 +1157,7 @@ function start() {
   // ping is presumed dead and destroyed.
   if (limits.heartbeatSecs > 0) {
     every(limits.heartbeatSecs * 1000, () => {
-      for (const entry of [...conns.values()]) entry.conn?.beat();
+      for (const entry of [...conns.values()]) if (!entry.closed) entry.conn?.beat();
     });
   }
   // Two ports, so a node can tell a NAT that gives each destination its own port: the two
@@ -1343,7 +1349,7 @@ async function accept(entry, key) {
  *  still mid-handshake. Every goodbye is written first, since ending one end of a splice
  *  ends the other. */
 function closeAll() {
-  const all = [...conns.values()];
+  const all = [...conns.values()].filter((entry) => !entry.closed);
   for (const entry of all) entry.conn?.shutdown(CLOSE_RESTART);
   for (const entry of all) shut(entry, entry.conn !== null);
 }
