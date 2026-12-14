@@ -291,6 +291,11 @@ test("a plain HTTP request is told to upgrade, and a malformed one is refused", 
   const huge = await f.tcp();
   await huge.data(Buffer.alloc(17 * 1024, 0x41));
   assert.equal(status(huge), 431);
+  const late = await f.tcp();
+  await late.data(Buffer.from("GET /v1/ HTTP/1.1\r\nHost: relay.test\r\nX-Pad: "));
+  await late.data(Buffer.from("A".repeat(20 * 1024) + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+    `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_KEY}\r\n\r\n`));
+  assert.equal(status(late), 431, "a head that ends in the chunk that takes it past the limit is refused too");
   const slow = await f.tcp();
   await slow.data(Buffer.from("GET /v1/ HTTP/1.1\r\n"));
   await f.advance(10_000);
@@ -588,6 +593,19 @@ test("splice traffic is metered per address: past its budget a sender is paused,
   assert.equal(sa.paused, false, "read again once the debt is paid back");
 });
 
+test("what a splice carries is metered even when the same bytes end it", async () => {
+  const f = await fixture(["--splice-rate", "1"]), a = await f.member(), b = await f.member();
+  const ticket = randomBytes(16);
+  await a.send(call(b.id.pk, ticket));
+  const sb = await f.join({ path: splicePath(calleeTicket(b)) });
+  const sa = await f.join({ path: splicePath(ticket.toString("hex")), head: Buffer.concat([frame(2, randomBytes(4096)), frame(8, Buffer.from([3, 232]))]) });
+  assert.equal(sa.closed && sb.closed, true);
+  assert.equal(serverFrames(sb)[0].payload.length, 4096, "forwarded");
+  const [sa2] = await f.splice(a, b);
+  await sa2.data(frame(2, Buffer.from("x")));
+  assert.equal(sa2.paused, true, "the address still owes for it");
+});
+
 test("a far end that cannot keep up pauses only the splice it is on", async () => {
   const f = await fixture(), a = await f.member(), b = await f.member(), c = await f.member();
   const [ab, ba] = await f.splice(a, b), [ac, ca] = await f.splice(a, c);
@@ -790,6 +808,19 @@ test("frame and input byte floods disconnect their sender", async () => {
   const large = await f.join();
   await large.data(Buffer.alloc(600 * 1024));
   assert.equal(large.destroyed, true, "bytes are charged before they are parsed");
+});
+
+test("links draining the relay-wide budget pause other senders, never cut them", async () => {
+  const f = await fixture(), a = await f.member();
+  // 512 KiB a link, its own burst, from addresses of their own: past the relay's 8 MiB.
+  for (let i = 0; i < 17; i++) await (await f.join({}, `10.0.0.${i + 1}`)).data(Buffer.alloc(500 * 1024));
+  await a.data(frame(9));
+  assert.equal(a.closed, false, "an innocent link is not cut");
+  assert.equal(a.paused, true, "only not read for a while");
+  await beats(f, 1);
+  assert.equal(a.closed, false, "nor reaped for a ping it could not read");
+  await f.advance(2000);
+  assert.equal(a.paused, false, "read again once the relay's budget is paid back");
 });
 
 test("an address opens control sockets at the registration rate", async () => {

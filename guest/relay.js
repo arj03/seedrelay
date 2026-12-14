@@ -169,6 +169,9 @@ class Bucket {
     this.refill();
     this.tokens -= n;
   }
+
+  /** Milliseconds until it is out of debt; 0 when it is not in debt. */
+  owed() { return Math.max(0, -this.refill()) * 1000 / this.rate; }
 }
 
 /** Buckets by client address. A bucket is forgotten once it has refilled, since a full
@@ -700,6 +703,7 @@ class ControlConn {
     this.pk = null;            // and its bytes
     this.alive = true;         // cleared each heartbeat, set on pong
     this.closing = false;      // told to go: nothing more it sends is read
+    this.throttled = false;    // not read until the relay-wide budgets are out of debt
     this.bytes = new Bucket(256 * 1024);
     this.frames = new Bucket(128);
     this.reader = new FrameReader(this, CONTROL_FRAMES);
@@ -731,21 +735,40 @@ class ControlConn {
   tellRooms(type, ...parts) { this.record(R_TELL, of(type), ...parts); }
 
   /** One chunk: every byte is charged before it is parsed, every frame before it is acted
-   *  on, and its messages are handled in order, each once the one before is done. */
+   *  on, and its messages are handled in order, each once the one before is done. A link
+   *  past its own budget is cut; past the relay's, it is only not read for a while. */
   async onData(chunk) {
     if (this.entry.closed || this.closing) return;
-    if (!this.bytes.spend(chunk.length) || !incomingBytes.spend(chunk.length)) { destroy(this.entry); return; }
+    if (!this.bytes.spend(chunk.length)) { destroy(this.entry); return; }
+    incomingBytes.charge(chunk.length);
     const ok = this.reader.push(chunk);
     for (const m of this.messages.splice(0)) {
       if (this.entry.closed || !(await this.onMessage(m))) return;
     }
-    if (!ok && !this.closing) destroy(this.entry);
+    if (!ok && !this.closing) { destroy(this.entry); return; }
+    this.throttle();
   }
 
   counted() {
-    if (this.frames.spend(1) && incomingFrames.spend(1)) return true;
-    destroy(this.entry);
-    return false;
+    if (!this.frames.spend(1)) { destroy(this.entry); return false; }
+    incomingFrames.charge(1);
+    return true;
+  }
+
+  /** The relay-wide budgets in debt pause whichever link reads next until they are paid
+   *  back, so a link draining them slows every sender and cuts none. */
+  throttle() {
+    const ms = Math.max(incomingBytes.owed(), incomingFrames.owed());
+    if (ms <= 0 || this.throttled || this.entry.closed) return;
+    this.throttled = true;
+    linkPause(this.entry.id, true);
+    later(ms, () => {
+      this.throttled = false;
+      if (this.entry.closed) return;
+      // Not read, it could not answer a ping: a full interval from here to answer one.
+      this.alive = true;
+      linkPause(this.entry.id, false);
+    });
   }
 
   head(_b0, len) { this.frame = new Uint8Array(len); this.frameAt = 0; }
@@ -840,6 +863,7 @@ class ControlConn {
   }
 
   beat() {
+    if (this.throttled) return;
     if (!this.alive) { destroy(this.entry); return; }
     this.alive = false;
     this.send(PING);
@@ -1015,6 +1039,8 @@ class SpliceEnd {
 
   async take(chunk) {
     this.alive = true;
+    // Charged before anything goes on, so a chunk that ends the splice is paid for too.
+    this.meter(chunk.length);
     this.out = [];
     const ok = this.reader.push(chunk);
     const parts = this.out;
@@ -1028,8 +1054,7 @@ class SpliceEnd {
     // above are unmasked, and must not land inside the frame they belong to.
     this.far.mid = this.reader.inData;
     if (this.ending) { endSoon(this.entry); endSoon(this.far.entry); return; }
-    if (!ok) { this.kill(); return; }
-    this.meter(chunk.length);
+    if (!ok) this.kill();
   }
 
   /** Drop both ends at once, neither ending the other gracefully on its way out. */
@@ -1049,7 +1074,7 @@ class SpliceEnd {
     if (b.tokens >= 0 || this.metered) return;
     this.metered = true;
     this.hold();
-    later(-b.tokens * 1000 / b.rate, () => { this.metered = false; this.release(); });
+    later(b.owed(), () => { this.metered = false; this.release(); });
   }
 
   /** Write to the far end; a far end holding more than SPLICE_HIGH holds this one until it
@@ -1208,11 +1233,9 @@ async function onBytes(entry, bytes) {
   if (entry.conn) { await entry.conn.onData(bytes); return; }
   const head = entry.head.length > 0 ? concatBytes([entry.head, bytes]) : bytes.slice();
   const end = indexOfHeadEnd(head, Math.max(0, entry.head.length - 3));
-  if (end < 0) {
-    entry.head = head;
-    if (head.length > MAX_HEAD_BYTES) refuse(entry, 431);
-    return;
-  }
+  // The head's size, whether it ends in this chunk or not.
+  if ((end < 0 ? head.length : end + 4) > MAX_HEAD_BYTES) { refuse(entry, 431); return; }
+  if (end < 0) { entry.head = head; return; }
   entry.head = EMPTY;
   const req = parseRequest(latin1(head.subarray(0, end)));
   if (!req) { refuse(entry, 400); return; }
