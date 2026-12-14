@@ -111,12 +111,16 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
     if (is) mates.get(id).add(key); else mates.get(id).delete(key);
     onMate(wanted.get(id), key, is);
   };
-  /** Send `key` this node's proofs of rooms `ids`, as an ask or an answer (`type`). */
+  /** Send `key` this node's proofs of rooms `ids`, as an ask or an answer (`type`), in
+   *  messages of at most a link's 16 rooms. */
   const sendProofs = (key, type, ids) => {
     if (!send || ids.length === 0) return;
-    void Promise.all(ids.map(async (id) => [...fromHex(id), ...(await roomProof(wanted.get(id), me, key))]))
-      .then((proofs) => send(key, Uint8Array.from([type, ...proofs.flat()])))
-      .catch(() => {});
+    for (let at = 0; at < ids.length; at += MAX_ROOMS) {
+      const batch = ids.slice(at, at + MAX_ROOMS);
+      void Promise.all(batch.map(async (id) => [...fromHex(id), ...(await roomProof(wanted.get(id), me, key))]))
+        .then((proofs) => send(key, Uint8Array.from([type, ...proofs.flat()])))
+        .catch(() => {});
+    }
   };
   /** Ask `key`, if linked, for each room it is heard in, not asked on this link. One that
    *  does not arrive is not asked again on this link. */

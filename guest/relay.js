@@ -52,15 +52,26 @@ const N_UDP_BIND = "link/udpBind", N_UDP_SEND = "link/udpSend";
 // N_TIMER_ARM, N_RANDOM, and N_WS for this bundle's RFC 6455 module (seedkernel's
 // ws.wasm, masking and the accept value), are the channel's (ake.js, framing.js).
 
+/** A host call nothing waits on; a refusal (a spent call budget, say) throws at the call
+ *  site, so it is caught here as well as a rejected round trip. */
+function callRetried(name, bytes) {
+  try { void host.call(name, bytes).catch(() => {}); } catch { /* the socket goes with its entry */ }
+}
 /** What a link still holds for the wire, after writing `bytes` to it (none only asks). */
 function linkSend(id, bytes) {
-  return host.call(N_SEND, concatBytes([u32(id), bytes])).then((r) => readU32(r, 0), () => 0);
+  try {
+    return host.call(N_SEND, concatBytes([u32(id), bytes])).then((r) => readU32(r, 0), () => 0);
+  } catch {
+    return Promise.resolve(0);
+  }
 }
-function linkPause(id, paused) { void host.call(N_PAUSE, concatBytes([u32(id), of(paused ? 1 : 0)])).catch(() => {}); }
-function linkClose(id, graceful, refused = () => {}) { void host.call(N_CLOSE, concatBytes([u32(id), of(graceful ? 1 : 0)])).catch(refused); }
+function linkPause(id, paused) { callRetried(N_PAUSE, concatBytes([u32(id), of(paused ? 1 : 0)])); }
+function linkClose(id, graceful, refused = () => {}) {
+  try { void host.call(N_CLOSE, concatBytes([u32(id), of(graceful ? 1 : 0)])).catch(refused); } catch { refused(); }
+}
 /** One line for the operator: the host prints a status that starts with a printable byte
  *  as it is. Never a key, a room or anything a client sent. */
-function log(line) { void host.call(N_STATUS, utf8Encode(line)).catch(() => {}); }
+function log(line) { callRetried(N_STATUS, utf8Encode(line)); }
 
 /** Host entropy, drawn a block at a time. */
 let pool = EMPTY, poolAt = 0;
@@ -424,19 +435,16 @@ const handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, unverifiedTimeoutMs = HANDSHAKE
 const linkKeepaliveMs = 0;
 /** Records per direction between ratchets: a node's relay links use the same, fixed. */
 const rekeyAfterFrames = 1 << 24;
-/** A link deadline `ms` from now, with a wake to see it. */
+/** A link deadline `ms` from now, with a wake to see it. The deadline is the timer's own
+ *  fire time, so a wake at it is never a sliver early for a missed deadline. */
 function dueIn(ms) {
-  later(ms, () => {
+  const timer = later(ms, () => {
     const t = now();
     for (const entry of conns.values()) {
       if (!entry.closed && entry.conn instanceof ControlConn) entry.conn.link.onWake(t);
     }
   });
-  return now() + ms;
-}
-/** A host call nothing waits on. */
-function callRetried(name, bytes) {
-  try { void host.call(name, bytes).catch(() => {}); } catch { /* the socket goes with its entry */ }
+  return timer.at;
 }
 
 /** A server→client frame header for a payload of `len` bytes, with the client frame's own
@@ -603,14 +611,17 @@ const destroy = (entry) => shut(entry, false);
 /** End a socket gracefully, so what is queued for it still goes out. */
 const endSoon = (entry) => shut(entry, true);
 
-/** A socket takes no more bytes; one `lingering` still counts under the caps. */
+/** A socket takes no more bytes; one `lingering` still counts under the caps (and its
+ *  conn's cap, via `onGone`, until the host says it is gone). */
 function gone(entry, lingering = false) {
   if (!lingering) {
     conns.delete(entry.id);
     bill(entry, null);
+    entry.conn?.onGone?.();
   }
   if (entry.closed) return;
   entry.closed = true;
+  entry.head = EMPTY;
   cancel(entry.timer);
   entry.conn?.onClose();
 }
@@ -704,6 +715,7 @@ class ControlConn {
     this.alive = true;         // cleared each heartbeat, set on pong
     this.closing = false;      // told to go: nothing more it sends is read
     this.throttled = false;    // not read until the relay-wide budgets are out of debt
+    this.throttleTimer = null; // the wake that looks at the relay-wide debt again
     this.bytes = new Bucket(256 * 1024);
     this.frames = new Bucket(128);
     this.reader = new FrameReader(this, CONTROL_FRAMES);
@@ -728,8 +740,12 @@ class ControlConn {
 
   send(frame) { write(this.entry, frame); }
 
-  /** One record of the relay wire, once the link is up. */
-  record(type, ...parts) { void this.link.send(concatBytes([of(type), ...parts])); }
+  /** One record of the relay wire, once the link is up. Nothing is written after the close
+   *  frame `shutdown` sent. */
+  record(type, ...parts) {
+    if (this.closing) return;
+    void this.link.send(concatBytes([of(type), ...parts]));
+  }
 
   /** One rooms message, in a tell. */
   tellRooms(type, ...parts) { this.record(R_TELL, of(type), ...parts); }
@@ -762,13 +778,23 @@ class ControlConn {
     if (ms <= 0 || this.throttled || this.entry.closed) return;
     this.throttled = true;
     linkPause(this.entry.id, true);
-    later(ms, () => {
-      this.throttled = false;
+    this.wakeWhenPaid();
+  }
+
+  /** Look at the relay-wide debt again when its wake comes: other links may have added to
+   *  it while this one was paused, so it waits for the whole debt, not its first share. */
+  wakeWhenPaid() {
+    const ms = Math.max(incomingBytes.owed(), incomingFrames.owed());
+    if (ms <= 0) {
+      this.throttleTimer = null;
       if (this.entry.closed) return;
+      this.throttled = false;
       // Not read, it could not answer a ping: a full interval from here to answer one.
       this.alive = true;
       linkPause(this.entry.id, false);
-    });
+      return;
+    }
+    this.throttleTimer = later(ms, () => { this.throttleTimer = null; this.wakeWhenPaid(); });
   }
 
   head(_b0, len) { this.frame = new Uint8Array(len); this.frameAt = 0; }
@@ -876,6 +902,8 @@ class ControlConn {
   }
 
   onClose() {
+    cancel(this.throttleTimer);
+    this.throttleTimer = null;
     if (this.key) unroute(this);
     for (const id of [...this.rooms.keys()]) this.leave(id);
     this.link.onChannelClosed();
@@ -921,8 +949,11 @@ async function openSplice(caller, calleeKey, ticket) {
   if (pending.has(hex) || (callsFrom.get(caller.addr) ?? 0) >= limits.maxPerRoom ||
       (splicesTo.get(pair) ?? 0) >= MAX_SPLICES_PER_CALLEE) return null;
   const calleeTicket = toHex(await random(TICKET_LEN));
-  // The draw may have let another call take the ticket.
-  return pending.has(hex) || pending.has(calleeTicket) ? null : new Splice(caller.addr, pair, hex, calleeTicket);
+  // The draw may have let another call take the ticket, or a concurrent call its place.
+  if (pending.has(hex) || pending.has(calleeTicket) ||
+      (callsFrom.get(caller.addr) ?? 0) >= limits.maxPerRoom ||
+      (splicesTo.get(pair) ?? 0) >= MAX_SPLICES_PER_CALLEE) return null;
+  return new Splice(caller.addr, pair, hex, calleeTicket);
 }
 
 class Splice {
@@ -995,6 +1026,7 @@ class SpliceEnd {
     this.alive = true;         // cleared each heartbeat, set on pong or on anything sent
     this.holds = 0;
     this.metered = false;      // held until its address's budget recovers
+    this.meterTimer = null;    // the wake that looks at that debt again
     this.holdTimer = null;     // held until the far end drains, and gives up on one that does not
     this.out = null;           // what one chunk forwards, in order, while it is read
     this.ending = false;       // a close came through: both ends go once it is forwarded
@@ -1005,6 +1037,9 @@ class SpliceEnd {
     // The socket's own before it is attached: attaching may join the splice, and what came
     // with the upgrade may end both sockets then and there, which only its conn undoes.
     entry.conn = this;
+    // What came with the upgrade is paid for now, even if the splice never joins: it is
+    // traffic through the splice, and it must not sit unbilled until the call expires.
+    if (this.early) this.meter(this.early.length);
     splice.attach(this);
   }
 
@@ -1015,7 +1050,7 @@ class SpliceEnd {
     this.linked = true;
     const early = this.early;
     this.early = null;
-    if (early) void this.take(early).then(() => this.release());
+    if (early) void this.take(early, true).then(() => this.release());
     else this.release();
   }
 
@@ -1037,10 +1072,10 @@ class SpliceEnd {
     await this.take(chunk);
   }
 
-  async take(chunk) {
+  async take(chunk, alreadyMetered = false) {
     this.alive = true;
     // Charged before anything goes on, so a chunk that ends the splice is paid for too.
-    this.meter(chunk.length);
+    if (!alreadyMetered) this.meter(chunk.length);
     this.out = [];
     const ok = this.reader.push(chunk);
     const parts = this.out;
@@ -1074,7 +1109,24 @@ class SpliceEnd {
     if (b.tokens >= 0 || this.metered) return;
     this.metered = true;
     this.hold();
-    later(b.owed(), () => { this.metered = false; this.release(); });
+    this.waitForBudget();
+  }
+
+  /** Look at the address's debt again when its wake comes: another splice of the same
+   *  address may have added to it while this one was paused. */
+  waitForBudget() {
+    const ms = spliceBudgets.get(this.addr).owed();
+    if (ms <= 0) {
+      this.meterTimer = null;
+      if (this.entry.closed) return;
+      this.metered = false;
+      this.release();
+      return;
+    }
+    this.meterTimer = later(ms, () => {
+      this.meterTimer = null;
+      if (!this.entry.closed) this.waitForBudget();
+    });
   }
 
   /** Write to the far end; a far end holding more than SPLICE_HIGH holds this one until it
@@ -1144,10 +1196,15 @@ class SpliceEnd {
     if (!this.mid) write(this.entry, closeFrame(code));
   }
 
+  /** Its socket is gone from the host at last: give back its place under the share. */
+  onGone() { spliceSockets--; }
+
   onClose() {
     cancel(this.holdTimer);
     this.holdTimer = null;
-    spliceSockets--;
+    cancel(this.meterTimer);
+    this.meterTimer = null;
+    this.early = null;
     this.linked = false;
     if (this.far?.linked) {
       this.far.linked = false;
@@ -1201,10 +1258,12 @@ function start() {
 
 /** The answer to a STUN request on one of the relay's ports, or null. */
 function stun(msg, ipB, port) {
+  const answer = stunResponse(msg, ipB, port);
+  if (!answer) return null;
   const addr = addressOf(ipText(ipB));
   if (!stunBudgets.has(addr) && !stunNewAddresses.spend(1)) return null;
   if (!stunBudgets.get(addr).spend(1)) return null;
-  return stunResponse(msg, ipB, port);
+  return answer;
 }
 
 // Refuse an upgrade with a short HTTP error and end the socket, before the protocol
@@ -1360,7 +1419,9 @@ async function upgrade(entry, req, head) {
 
 /** Switch protocols: false when the socket went meanwhile. */
 async function accept(entry, key) {
-  const value = utf8Decode(await host.call(N_WS, concatBytes([of(WS_OP_ACCEPT), utf8Encode(key)])));
+  let value;
+  try { value = utf8Decode(await host.call(N_WS, concatBytes([of(WS_OP_ACCEPT), utf8Encode(key)]))); }
+  catch { destroy(entry); return false; }
   if (entry.closed) return false;
   write(entry, utf8Encode("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
     `Sec-WebSocket-Accept: ${value}\r\n\r\n`));
@@ -1431,7 +1492,7 @@ const ops = {
       const group = concatBytes(answers);
       groups.push(u32(socket), u32(group.length), group);
     }
-    if (groups.length > 0) void host.call(N_UDP_SEND, concatBytes(groups)).catch(() => {});
+    if (groups.length > 0) callRetried(N_UDP_SEND, concatBytes(groups));
   },
   /** `start`: answers the contact secret a relay link presents and then the STUN ports,
    *  `[len u8][secret len][port u16]*`, the secret empty for an open relay. */

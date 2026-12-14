@@ -119,10 +119,13 @@ encrypted end to end. A node dialing `ws://relay.example` registers just as one 
 | Per connection | 128 frames/s and 256 KiB/s |
 | Across the relay | 8,192 frames/s and 4 MiB/s |
 
-Exceeding an incoming budget drops the sender. A relay at `maxConns` drops new TCP
-connections, and one whose splices hold 7/8 of it refuses new splices with `503`, so
-nodes can still register. Other socket caps get `429` before the upgrade; room caps get
-`refused`. None of this protects against a distributed denial of service.
+A relay link past its own incoming budget is dropped. When the relay-wide budgets are
+spent, the link reading next is paused and reads again only once the debt is paid, so
+senders are slowed, not cut. A socket ended gracefully keeps its place under these caps
+until the host reports it gone. A relay at `maxConns` drops new TCP connections, and one
+whose splices hold 7/8 of it refuses new splices with `503`, so nodes can still register.
+Other socket caps get `429` before the upgrade; room caps get `refused`. None of this
+protects against a distributed denial of service.
 
 ## Sizing
 

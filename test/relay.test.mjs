@@ -525,6 +525,26 @@ test("splices take at most their share of the relay, so nodes can still register
   assert.equal((await f.member()).closed, false, "a control socket still fits");
 });
 
+test("a splice ended gracefully keeps its place in the splice share until its sockets are gone", async () => {
+  const f = await fixture(["--max-conns", "48", "--max-per-ip", "100"]);
+  const a = await f.member(), b = await f.member(), c = await f.member(), d = await f.member();
+  const splices = [];
+  for (let i = 0; i < 8; i++) splices.push(await f.splice(a, b));
+  for (let i = 0; i < 8; i++) splices.push(await f.splice(a, c));
+  for (let i = 0; i < 5; i++) splices.push(await f.splice(a, d));
+  // 42 splice sockets (all the share of 48 leaves) and 4 relay links: 46 conns.
+  const [x, y] = splices[0];
+  x.halfOpen = y.halfOpen = true;
+  await x.data(frame(8, Buffer.from([3, 232])));
+  assert.equal(x.ended && y.ended, true);
+  const [caller, callee] = await f.splice(a, d);
+  assert.equal(status(caller), 503, "lingering ends still hold the share");
+  assert.equal(callee.closed, true, "and their call's other end is refused too");
+  const newcomer = await f.member();
+  assert.equal(newcomer.closed, false, "so a control socket still fits");
+  assert.equal(typed(newcomer)[0]?.[0], 0x01);
+});
+
 /** A STUN Binding request with `txid`. */
 const binding = (txid = randomBytes(12)) => Buffer.concat([Buffer.from([0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]), txid]);
 /** The address and port a Binding response's XOR-MAPPED-ADDRESS names. */
@@ -570,6 +590,17 @@ test("STUN: a Binding request learns the address it came from, and nothing else 
   assert.ok(await g.relay.stun(binding(), known, 7));
 });
 
+test("malformed STUN requests are refused before they spend any budget", async () => {
+  const f = await fixture();
+  const bad = binding().subarray(0, 19);
+  for (let i = 0; i < 600; i++) assert.equal(await f.relay.stun(bad, `10.1.${i >> 8}.${i & 255}`, 7), null);
+  assert.ok(await f.relay.stun(binding(), "192.0.2.50", 7), "a new address still has its share");
+  for (let i = 0; i < 100; i++) assert.equal(await f.relay.stun(bad, "192.0.2.51", 7), null);
+  let answered = 0;
+  for (let i = 0; i < 100; i++) if (await f.relay.stun(binding(), "192.0.2.51", 7)) answered++;
+  assert.equal(answered, 40, "and its requests still have their own burst");
+});
+
 test("one address takes only a few of a room's seats: past them a join is refused, not the socket", async () => {
   const f = await fixture(["--max-per-room-ip", "2"]);
   assert.equal(ofType(await f.roomMember(), 0x07).length, 0);
@@ -604,6 +635,29 @@ test("what a splice carries is metered even when the same bytes end it", async (
   const [sa2] = await f.splice(a, b);
   await sa2.data(frame(2, Buffer.from("x")));
   assert.equal(sa2.paused, true, "the address still owes for it");
+});
+
+test("a splice socket's early bytes are charged even before the splice joins", async () => {
+  const f = await fixture(["--splice-rate", "0.1"]), a = await f.member(), b = await f.member();
+  const ticket = randomBytes(16);
+  await a.send(call(b.id.pk, ticket));
+  const waiting = await f.join({ path: splicePath(ticket.toString("hex")), head: frame(2, randomBytes(4096)) });
+  assert.equal(waiting.closed, false, "the call still waits for its other end");
+  const [sa] = await f.splice(a, b);
+  await sa.data(frame(2, Buffer.from("x")));
+  assert.equal(sa.paused, true, "the address still owes for the early bytes");
+});
+
+test("splices sharing an address wait for its whole splice-rate debt", async () => {
+  const f = await fixture(["--splice-rate", "1"]), a = await f.member(), b = await f.member(), c = await f.member();
+  const [s1] = await f.splice(a, b), [s2] = await f.splice(a, c);
+  await s1.data(frame(2, randomBytes(4096)));
+  await s2.data(frame(2, randomBytes(4096)));
+  assert.equal(s1.paused && s2.paused, true);
+  await f.advance(2100);
+  assert.equal(s1.paused && s2.paused, true, "a splice does not resume on its first share of the debt");
+  await f.advance(4100);
+  assert.equal(s1.paused || s2.paused, false, "both read again once the whole debt is paid");
 });
 
 test("a far end that cannot keep up pauses only the splice it is on", async () => {
@@ -823,6 +877,20 @@ test("links draining the relay-wide budget pause other senders, never cut them",
   assert.equal(a.paused, false, "read again once the relay's budget is paid back");
 });
 
+test("a paused link waits for the whole relay-wide debt, not its first share", async () => {
+  const f = await fixture(), a = await f.member(), c = await f.member();
+  for (let i = 0; i < 17; i++) await (await f.join({}, `10.0.0.${i + 1}`)).data(Buffer.alloc(500 * 1024));
+  await a.data(frame(9));
+  assert.equal(a.paused, true);
+  await c.data(Buffer.alloc(500 * 1024));
+  assert.equal(c.destroyed, true, "a link past its own budget is still cut");
+  await f.advance(100);
+  assert.equal(a.paused, true, "the later debt keeps it paused");
+  assert.equal(a.closed, false);
+  await f.advance(200);
+  assert.equal(a.paused, false, "read again once the whole debt is paid");
+});
+
 test("an address opens control sockets at the registration rate", async () => {
   const f = await fixture(["--register-rate", "1"]);
   assert.equal((await f.join()).closed, false);
@@ -850,11 +918,15 @@ test("an address joins rooms at the registration rate, so leaving and joining ag
 
 test("closing the relay tells every socket it is restarting", async () => {
   const f = await fixture(), a = await f.member(), b = await f.member(), handshaking = await f.tcp();
+  await a.send(joinRoom("room"));
+  await b.send(joinRoom("room"));
   const [sa, sb] = await f.splice(a, b);
   await f.relay.call("close");
   for (const s of [a, b, sa, sb]) {
     assert.equal(s.ended, true);
     assert.equal(closeCode(s), 1012);
+    const frames = serverFrames(s);
+    assert.equal(frames.slice(frames.findIndex((x) => x.opcode === 8) + 1).length, 0, "nothing follows the close frame");
   }
   assert.equal(handshaking.destroyed, true, "a socket still mid-handshake is dropped");
 });
@@ -1044,6 +1116,19 @@ test("the room client answers every ask, so a peer that lost its proofs unseen g
   await seat(b, "room", a.me);
   await waitFor(() => b.mates.has(`room ${a.me}`));
   assert.equal(a.mates.has(`room ${b.me}`), true);
+});
+
+test("the room client sends more than a link's sixteen proof rooms in batches", async () => {
+  const PROOF_LEN = 64;
+  const { nodes: [a, b], sent } = roomNodes(2);
+  const rooms = Array.from({ length: 17 }, (_, i) => `r${i}`);
+  for (const name of rooms) { await a.c.join(name); await b.c.join(name); }
+  for (const name of rooms) await seat(a, name, b.me);
+  link(a, b.me); link(b, a.me);
+  await waitFor(() => a.mates.size === 17);
+  const batches = sent.filter(([from, to, bytes]) => from === a.me && to === b.me && bytes[0] === 0)
+    .map(([, , bytes]) => (bytes.length - 1) / PROOF_LEN);
+  assert.deepEqual(batches.sort((x, y) => y - x), [16, 1], "one message of sixteen proofs and one of the rest");
 });
 
 test("the room client sends a peer that does not take proofs one a link, and without send, none", async () => {
