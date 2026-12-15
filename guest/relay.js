@@ -181,8 +181,16 @@ class Bucket {
     this.tokens -= n;
   }
 
-  /** Milliseconds until it is out of debt; 0 when it is not in debt. */
-  owed() { return Math.max(0, -this.refill()) * 1000 / this.rate; }
+  /** Milliseconds until it is out of debt; 0 when it is not in debt. A debt of less than
+   *  a nanosecond is floating-point residue from the refill at the wake, not debt: waking
+   *  for it would schedule a timer at the very same instant over and over. */
+  owed() {
+    const debt = -this.refill();
+    if (debt <= 0) return 0;
+    const ms = debt * 1000 / this.rate;
+    if (ms < 1e-6) { this.tokens = 0; return 0; }
+    return ms;
+  }
 }
 
 /** Buckets by client address. A bucket is forgotten once it has refilled, since a full
@@ -375,8 +383,16 @@ const STUN_COOKIE = 0x2112a442, STUN_RATE = 20, STUN_NEW_RATE = 256;
  *  `port`, carrying its XOR-MAPPED-ADDRESS; null for anything else. */
 function stunResponse(msg, ip, port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (ip.length !== 4 && ip.length !== 16) return null;
   if (msg.length < 20 || msg.length % 4 !== 0 || readU16(msg, 0) !== 0x0001 ||
       readU16(msg, 2) !== msg.length - 20 || readU32(msg, 4) !== STUN_COOKIE) return null;
+  // Every attribute is a type and length followed by its value padded to four bytes.
+  for (let at = 20; at < msg.length;) {
+    if (at + 4 > msg.length) return null;
+    const len = readU16(msg, at + 2), padded = (len + 3) & ~3;
+    if (at + 4 + padded > msg.length) return null;
+    at += 4 + padded;
+  }
   const v6 = ip.length === 16;
   const out = new Uint8Array(28 + ip.length);
   out.set(of(0x01, 0x01, 0, 8 + ip.length), 0);
@@ -598,14 +614,14 @@ function write(entry, bytes) {
   void linkSend(entry.id, bytes).then((backlog) => { if (backlog > MAX_SOCKET_BACKLOG) destroy(entry); });
 }
 
-/** A socket is done: tell the host, and forget it. One ended gracefully lingers at the
- *  host while what is queued flushes, so it keeps its place under the caps until the host
- *  says it is gone (`linkClosed`): otherwise a peer that never closes its side holds
- *  sockets past them. */
+/** A socket is done: tell the host, and forget it. It keeps its place under the caps
+ *  until the host says it is gone (`linkClosed`), as the host counts it until then: one
+ *  ended gracefully lingers while what is queued flushes, and a peer that never closes its
+ *  side would otherwise hold sockets past them. A refused close frees it at once. */
 function shut(entry, graceful) {
   if (entry.closed) return;
+  gone(entry, true);
   linkClose(entry.id, graceful, () => gone(entry));
-  gone(entry, graceful);
 }
 const destroy = (entry) => shut(entry, false);
 /** End a socket gracefully, so what is queued for it still goes out. */
@@ -614,8 +630,7 @@ const endSoon = (entry) => shut(entry, true);
 /** A socket takes no more bytes; one `lingering` still counts under the caps (and its
  *  conn's cap, via `onGone`, until the host says it is gone). */
 function gone(entry, lingering = false) {
-  if (!lingering) {
-    conns.delete(entry.id);
+  if (!lingering && conns.delete(entry.id)) {
     bill(entry, null);
     entry.conn?.onGone?.();
   }
@@ -1080,8 +1095,14 @@ class SpliceEnd {
     const ok = this.reader.push(chunk);
     const parts = this.out;
     this.out = null;
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i].key) parts[i] = await unmask(parts[i].piece, parts[i].key);
+    try {
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i].key) parts[i] = await unmask(parts[i].piece, parts[i].key);
+      }
+    } catch {
+      // The module failed mid-chunk: the stream is no longer whole.
+      this.kill();
+      return;
     }
     if (parts.length > 0) this.forward(concatBytes(parts));
     // Only now is the far end's wire where the parse left it. Until then it stays marked
@@ -1275,7 +1296,8 @@ function refuse(entry, status, note) {
 }
 
 /** A TCP socket the host accepted, accounted before any HTTP header arrives. Trusted
- *  proxies share the global cap here; their forwarded clients are charged at upgrade. */
+ *  proxies share the global cap here; their forwarded clients are charged once their
+ *  headers name them. */
 function opened(id, remote) {
   const ip = normalizeIp(remote) ?? "unknown";
   const entry = { id, ip, account: null, timer: null, conn: null, head: EMPTY, closed: false };
@@ -1298,6 +1320,13 @@ async function onBytes(entry, bytes) {
   entry.head = EMPTY;
   const req = parseRequest(latin1(head.subarray(0, end)));
   if (!req) { refuse(entry, 400); return; }
+  // Charge the socket to the client its headers name before anything else can refuse or
+  // end it: a refused or plain request from a trusted proxy lingers too, and must not
+  // hold only the relay-wide cap while its own address has a free share.
+  const ip = clientIp(req.headers, entry.ip);
+  if (ip === null) { refuse(entry, 400, "invalid proxy address chain"); return; }
+  const addr = addressOf(ip);
+  if (!bill(entry, addr)) { refuse(entry, 429, "per-ip cap"); return; }
   if (!req.upgrade) {
     // A plain HTTP request: say what this is, and close.
     const body = utf8Encode("seedrelay: connect a WebSocket to ws://<host>:<port>/v1/\n");
@@ -1306,7 +1335,7 @@ async function onBytes(entry, bytes) {
     endSoon(entry);
     return;
   }
-  await upgrade(entry, req, head.subarray(end + 4));
+  await upgrade(entry, req, head.subarray(end + 4), addr);
 }
 
 /** Where `\r\n\r\n` starts in `b`, looking from `from`; -1 if it is not there. */
@@ -1366,7 +1395,7 @@ function clientIp(headers, ip) {
   return ip;
 }
 
-async function upgrade(entry, req, head) {
+async function upgrade(entry, req, head, addr) {
   const key = req.headers["sec-websocket-key"];
   if (req.method !== "GET" || req.headers.upgrade.toLowerCase() !== "websocket" ||
       req.headers["sec-websocket-version"] !== "13" || !/^[A-Za-z0-9+/]{22}==$/.test(key ?? "")) {
@@ -1388,9 +1417,6 @@ async function upgrade(entry, req, head) {
     refuse(entry, target, target === 404 ? "not a path of the wire this relay speaks" : "bad ticket");
     return;
   }
-  const ip = clientIp(req.headers, entry.ip);
-  if (ip === null) { refuse(entry, 400, "invalid proxy address chain"); return; }
-  const addr = addressOf(ip);
 
   if (target.splice !== null) {
     // A splice socket needs a ticket a call handed out, and is charged to its caller.
@@ -1409,7 +1435,6 @@ async function upgrade(entry, req, head) {
     return;
   }
 
-  if (!bill(entry, addr)) { refuse(entry, 429, "per-ip cap"); return; }
   if (registrations && !registrations.get(addr).spend(1)) { refuse(entry, 429, "registration rate"); return; }
   if (!(await accept(entry, key))) return;
   entry.conn = new ControlConn(entry, addr);

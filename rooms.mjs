@@ -112,14 +112,20 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
     onMate(wanted.get(id), key, is);
   };
   /** Send `key` this node's proofs of rooms `ids`, as an ask or an answer (`type`), in
-   *  messages of at most a link's 16 rooms. */
+   *  messages of at most a link's 16 rooms. A room left while the proofs were made is
+   *  left out rather than proved after the fact. */
   const sendProofs = (key, type, ids) => {
     if (!send || ids.length === 0) return;
     for (let at = 0; at < ids.length; at += MAX_ROOMS) {
       const batch = ids.slice(at, at + MAX_ROOMS);
-      void Promise.all(batch.map(async (id) => [...fromHex(id), ...(await roomProof(wanted.get(id), me, key))]))
-        .then((proofs) => send(key, Uint8Array.from([type, ...proofs.flat()])))
-        .catch(() => {});
+      void Promise.all(batch.map(async (id) => {
+        const name = wanted.get(id);
+        if (name === undefined) return null;
+        return [id, [...fromHex(id), ...(await roomProof(name, me, key))]];
+      })).then((proofs) => {
+        const kept = proofs.filter((proof) => proof && wanted.has(proof[0]));
+        if (kept.length > 0) send(key, Uint8Array.from([type, ...kept.flatMap(([, bytes]) => bytes)]));
+      }).catch(() => {});
     }
   };
   /** Ask `key`, if linked, for each room it is heard in, not asked on this link. One that

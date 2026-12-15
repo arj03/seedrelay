@@ -599,6 +599,12 @@ test("malformed STUN requests are refused before they spend any budget", async (
   let answered = 0;
   for (let i = 0; i < 100; i++) if (await f.relay.stun(binding(), "192.0.2.51", 7)) answered++;
   assert.equal(answered, 40, "and its requests still have their own burst");
+  const truncated = Buffer.concat([binding(), Buffer.from([0x00, 0x06, 0x00, 0x08, 1, 2, 3, 4])]);
+  truncated.writeUInt16BE(8, 2);
+  assert.equal(await f.relay.stun(truncated, "192.0.2.52", 7), null, "an attribute past the message");
+  let attrAnswered = 0;
+  for (let i = 0; i < 100; i++) if (await f.relay.stun(binding(), "192.0.2.52", 7)) attrAnswered++;
+  assert.equal(attrAnswered, 40, "a malformed attribute spends no budget");
 });
 
 test("one address takes only a few of a room's seats: past them a join is refused, not the socket", async () => {
@@ -732,11 +738,12 @@ test("a splice end is not pinged inside a frame whose rest is still being unmask
   const payload = randomBytes(1000), bytes = frame(2, payload);
   await sa.data(bytes.subarray(0, 500));
   await f.advance(29_999); // the clock starts at 0, so the first heartbeat is 1 ms away
-  // The rest is parsed and waits on the ws module while the heartbeat comes due.
+  // The rest is parsed and waits on the ws module while the heartbeat comes due; the wake
+  // waits for that read, as seedkernel runs one event at a time.
   await Promise.all([sa.data(bytes.subarray(500)), f.advance(1)]);
   const got = serverFrames(sb);
   assert.deepEqual(got[0].payload, payload, "the frame arrives whole");
-  assert.equal(got.length, 1, "and nothing was written inside it");
+  assert.deepEqual(got.map((g) => g.opcode), [2, 9], "and the ping comes after it, not inside it");
   await sa.data(frame(10)); // the sender answers the ping it was sent
   await f.beat();
   assert.equal(serverFrames(sb).at(-1).opcode, 9, "the next heartbeat pings it");
@@ -853,6 +860,21 @@ test("a socket ended gracefully keeps its slot until it is gone, so a half-open 
   assert.equal((await f.tcp("192.0.2.3")).destroyed, true, "the relay is still full");
   await plain.finish();
   assert.equal((await f.tcp("192.0.2.1")).closed, false);
+});
+
+test("a trusted proxy's plain request is charged to the forwarded client", async () => {
+  const f = await fixture(["--trusted-proxy", "127.0.0.1", "--max-conns", "8", "--max-per-ip", "1"]);
+  const plain = await f.tcp();
+  plain.halfOpen = true;
+  await plain.data(Buffer.from("GET / HTTP/1.1\r\nHost: relay.test\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n"));
+  assert.equal(status(plain), 426);
+  const same = await f.join({ headers: { "x-forwarded-for": "192.0.2.1" } });
+  assert.equal(status(same), 429, "the plain request still holds the client's share");
+  const other = await f.join({ headers: { "x-forwarded-for": "192.0.2.2" } });
+  assert.equal(other.closed, false, "another client has its own share");
+  await plain.finish();
+  const again = await f.join({ headers: { "x-forwarded-for": "192.0.2.1" } });
+  assert.equal(again.closed, false, "and the client gets its share back when the socket is gone");
 });
 
 test("frame and input byte floods disconnect their sender", async () => {

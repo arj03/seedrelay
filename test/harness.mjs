@@ -124,6 +124,8 @@ export async function relayRealm(args = []) {
     host: { call: (name, bytes) => calls[name](Array.isArray(bytes) ? Buffer.concat(bytes.map(asBuffer)) : asBuffer(bytes)) },
   });
   vm.runInContext(preamble("HOST", { identity: Buffer.from(id.publicKey).toString("hex") }) + preamble("APP", manifest.guest.config) + preamble("LOCAL", relayConfig(options)) + source, context);
+  // The event the relay is answering, which the next one waits for.
+  let turn = Promise.resolve();
 
   const relay = {
     logs, links, sent,
@@ -136,11 +138,14 @@ export async function relayRealm(args = []) {
     secret: options.open ? null : options.secrets[0] ?? Buffer.from(sodium.sha256(
       Buffer.concat([CONTACT_TAG, sodium.crypto_sign_detached(Buffer.concat([DOMAIN_LINK_SCOPE, CONTACT_TAG]), id.privateKey)]))).toString("hex"),
     /** Hand the relay one event from the host, let everything it set off finish, and give
-     *  its answer. */
+     *  its answer. One at a time, as seedkernel runs a realm's invocations: an event waits
+     *  until the one before it has answered. */
     async event(args) {
-      const out = await context.onHost(args.build());
+      const out = turn.then(() => context.onHost(args.build()));
+      turn = out.then(() => {}, () => {});
+      const answer = await out;
       await settle();
-      return out;
+      return answer;
     },
     /** A TCP socket accepted from `address`. */
     async tcp(address = "127.0.0.1") {
