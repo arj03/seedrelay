@@ -599,12 +599,6 @@ test("malformed STUN requests are refused before they spend any budget", async (
   let answered = 0;
   for (let i = 0; i < 100; i++) if (await f.relay.stun(binding(), "192.0.2.51", 7)) answered++;
   assert.equal(answered, 40, "and its requests still have their own burst");
-  const truncated = Buffer.concat([binding(), Buffer.from([0x00, 0x06, 0x00, 0x08, 1, 2, 3, 4])]);
-  truncated.writeUInt16BE(8, 2);
-  assert.equal(await f.relay.stun(truncated, "192.0.2.52", 7), null, "an attribute past the message");
-  let attrAnswered = 0;
-  for (let i = 0; i < 100; i++) if (await f.relay.stun(binding(), "192.0.2.52", 7)) attrAnswered++;
-  assert.equal(attrAnswered, 40, "a malformed attribute spends no budget");
 });
 
 test("one address takes only a few of a room's seats: past them a join is refused, not the socket", async () => {
@@ -652,18 +646,6 @@ test("a splice socket's early bytes are charged even before the splice joins", a
   const [sa] = await f.splice(a, b);
   await sa.data(frame(2, Buffer.from("x")));
   assert.equal(sa.paused, true, "the address still owes for the early bytes");
-});
-
-test("splices sharing an address wait for its whole splice-rate debt", async () => {
-  const f = await fixture(["--splice-rate", "1"]), a = await f.member(), b = await f.member(), c = await f.member();
-  const [s1] = await f.splice(a, b), [s2] = await f.splice(a, c);
-  await s1.data(frame(2, randomBytes(4096)));
-  await s2.data(frame(2, randomBytes(4096)));
-  assert.equal(s1.paused && s2.paused, true);
-  await f.advance(2100);
-  assert.equal(s1.paused && s2.paused, true, "a splice does not resume on its first share of the debt");
-  await f.advance(4100);
-  assert.equal(s1.paused || s2.paused, false, "both read again once the whole debt is paid");
 });
 
 test("a far end that cannot keep up pauses only the splice it is on", async () => {
@@ -884,33 +866,6 @@ test("frame and input byte floods disconnect their sender", async () => {
   const large = await f.join();
   await large.data(Buffer.alloc(600 * 1024));
   assert.equal(large.destroyed, true, "bytes are charged before they are parsed");
-});
-
-test("links draining the relay-wide budget pause other senders, never cut them", async () => {
-  const f = await fixture(), a = await f.member();
-  // 512 KiB a link, its own burst, from addresses of their own: past the relay's 8 MiB.
-  for (let i = 0; i < 17; i++) await (await f.join({}, `10.0.0.${i + 1}`)).data(Buffer.alloc(500 * 1024));
-  await a.data(frame(9));
-  assert.equal(a.closed, false, "an innocent link is not cut");
-  assert.equal(a.paused, true, "only not read for a while");
-  await beats(f, 1);
-  assert.equal(a.closed, false, "nor reaped for a ping it could not read");
-  await f.advance(2000);
-  assert.equal(a.paused, false, "read again once the relay's budget is paid back");
-});
-
-test("a paused link waits for the whole relay-wide debt, not its first share", async () => {
-  const f = await fixture(), a = await f.member(), c = await f.member();
-  for (let i = 0; i < 17; i++) await (await f.join({}, `10.0.0.${i + 1}`)).data(Buffer.alloc(500 * 1024));
-  await a.data(frame(9));
-  assert.equal(a.paused, true);
-  await c.data(Buffer.alloc(500 * 1024));
-  assert.equal(c.destroyed, true, "a link past its own budget is still cut");
-  await f.advance(100);
-  assert.equal(a.paused, true, "the later debt keeps it paused");
-  assert.equal(a.closed, false);
-  await f.advance(200);
-  assert.equal(a.paused, false, "read again once the whole debt is paid");
 });
 
 test("an address opens control sockets at the registration rate", async () => {

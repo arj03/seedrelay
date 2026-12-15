@@ -181,16 +181,8 @@ class Bucket {
     this.tokens -= n;
   }
 
-  /** Milliseconds until it is out of debt; 0 when it is not in debt. A debt of less than
-   *  a nanosecond is floating-point residue from the refill at the wake, not debt: waking
-   *  for it would schedule a timer at the very same instant over and over. */
-  owed() {
-    const debt = -this.refill();
-    if (debt <= 0) return 0;
-    const ms = debt * 1000 / this.rate;
-    if (ms < 1e-6) { this.tokens = 0; return 0; }
-    return ms;
-  }
+  /** Milliseconds until it is out of debt; 0 when it is not in debt. */
+  owed() { return Math.max(0, -this.refill()) * 1000 / this.rate; }
 }
 
 /** Buckets by client address. A bucket is forgotten once it has refilled, since a full
@@ -383,16 +375,8 @@ const STUN_COOKIE = 0x2112a442, STUN_RATE = 20, STUN_NEW_RATE = 256;
  *  `port`, carrying its XOR-MAPPED-ADDRESS; null for anything else. */
 function stunResponse(msg, ip, port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  if (ip.length !== 4 && ip.length !== 16) return null;
   if (msg.length < 20 || msg.length % 4 !== 0 || readU16(msg, 0) !== 0x0001 ||
       readU16(msg, 2) !== msg.length - 20 || readU32(msg, 4) !== STUN_COOKIE) return null;
-  // Every attribute is a type and length followed by its value padded to four bytes.
-  for (let at = 20; at < msg.length;) {
-    if (at + 4 > msg.length) return null;
-    const len = readU16(msg, at + 2), padded = (len + 3) & ~3;
-    if (at + 4 + padded > msg.length) return null;
-    at += 4 + padded;
-  }
   const v6 = ip.length === 16;
   const out = new Uint8Array(28 + ip.length);
   out.set(of(0x01, 0x01, 0, 8 + ip.length), 0);
@@ -729,8 +713,6 @@ class ControlConn {
     this.pk = null;            // and its bytes
     this.alive = true;         // cleared each heartbeat, set on pong
     this.closing = false;      // told to go: nothing more it sends is read
-    this.throttled = false;    // not read until the relay-wide budgets are out of debt
-    this.throttleTimer = null; // the wake that looks at the relay-wide debt again
     this.bytes = new Bucket(256 * 1024);
     this.frames = new Bucket(128);
     this.reader = new FrameReader(this, CONTROL_FRAMES);
@@ -767,49 +749,21 @@ class ControlConn {
 
   /** One chunk: every byte is charged before it is parsed, every frame before it is acted
    *  on, and its messages are handled in order, each once the one before is done. A link
-   *  past its own budget is cut; past the relay's, it is only not read for a while. */
+   *  past its budget is cut. */
   async onData(chunk) {
     if (this.entry.closed || this.closing) return;
     if (!this.bytes.spend(chunk.length)) { destroy(this.entry); return; }
-    incomingBytes.charge(chunk.length);
     const ok = this.reader.push(chunk);
     for (const m of this.messages.splice(0)) {
       if (this.entry.closed || !(await this.onMessage(m))) return;
     }
-    if (!ok && !this.closing) { destroy(this.entry); return; }
-    this.throttle();
+    if (!ok && !this.closing) destroy(this.entry);
   }
 
   counted() {
-    if (!this.frames.spend(1)) { destroy(this.entry); return false; }
-    incomingFrames.charge(1);
-    return true;
-  }
-
-  /** The relay-wide budgets in debt pause whichever link reads next until they are paid
-   *  back, so a link draining them slows every sender and cuts none. */
-  throttle() {
-    const ms = Math.max(incomingBytes.owed(), incomingFrames.owed());
-    if (ms <= 0 || this.throttled || this.entry.closed) return;
-    this.throttled = true;
-    linkPause(this.entry.id, true);
-    this.wakeWhenPaid();
-  }
-
-  /** Look at the relay-wide debt again when its wake comes: other links may have added to
-   *  it while this one was paused, so it waits for the whole debt, not its first share. */
-  wakeWhenPaid() {
-    const ms = Math.max(incomingBytes.owed(), incomingFrames.owed());
-    if (ms <= 0) {
-      this.throttleTimer = null;
-      if (this.entry.closed) return;
-      this.throttled = false;
-      // Not read, it could not answer a ping: a full interval from here to answer one.
-      this.alive = true;
-      linkPause(this.entry.id, false);
-      return;
-    }
-    this.throttleTimer = later(ms, () => { this.throttleTimer = null; this.wakeWhenPaid(); });
+    if (this.frames.spend(1)) return true;
+    destroy(this.entry);
+    return false;
   }
 
   head(_b0, len) { this.frame = new Uint8Array(len); this.frameAt = 0; }
@@ -904,7 +858,6 @@ class ControlConn {
   }
 
   beat() {
-    if (this.throttled) return;
     if (!this.alive) { destroy(this.entry); return; }
     this.alive = false;
     this.send(PING);
@@ -917,8 +870,6 @@ class ControlConn {
   }
 
   onClose() {
-    cancel(this.throttleTimer);
-    this.throttleTimer = null;
     if (this.key) unroute(this);
     for (const id of [...this.rooms.keys()]) this.leave(id);
     this.link.onChannelClosed();
@@ -1041,7 +992,6 @@ class SpliceEnd {
     this.alive = true;         // cleared each heartbeat, set on pong or on anything sent
     this.holds = 0;
     this.metered = false;      // held until its address's budget recovers
-    this.meterTimer = null;    // the wake that looks at that debt again
     this.holdTimer = null;     // held until the far end drains, and gives up on one that does not
     this.out = null;           // what one chunk forwards, in order, while it is read
     this.ending = false;       // a close came through: both ends go once it is forwarded
@@ -1130,24 +1080,7 @@ class SpliceEnd {
     if (b.tokens >= 0 || this.metered) return;
     this.metered = true;
     this.hold();
-    this.waitForBudget();
-  }
-
-  /** Look at the address's debt again when its wake comes: another splice of the same
-   *  address may have added to it while this one was paused. */
-  waitForBudget() {
-    const ms = spliceBudgets.get(this.addr).owed();
-    if (ms <= 0) {
-      this.meterTimer = null;
-      if (this.entry.closed) return;
-      this.metered = false;
-      this.release();
-      return;
-    }
-    this.meterTimer = later(ms, () => {
-      this.meterTimer = null;
-      if (!this.entry.closed) this.waitForBudget();
-    });
+    later(b.owed(), () => { this.metered = false; this.release(); });
   }
 
   /** Write to the far end; a far end holding more than SPLICE_HIGH holds this one until it
@@ -1223,8 +1156,6 @@ class SpliceEnd {
   onClose() {
     cancel(this.holdTimer);
     this.holdTimer = null;
-    cancel(this.meterTimer);
-    this.meterTimer = null;
     this.early = null;
     this.linked = false;
     if (this.far?.linked) {
@@ -1238,8 +1169,6 @@ class SpliceEnd {
 // ─── the relay ───────────────────────────────────────────────────────────
 
 // Global budgets survive reconnects and room turnover.
-const incomingBytes = new Bucket(4 * 1024 * 1024);
-const incomingFrames = new Bucket(8192);
 const registrations = limits.registerRate > 0 ? new AddressBudgets(limits.registerRate) : null;
 const joins = limits.registerRate > 0 ? new AddressBudgets(limits.registerRate, Math.max(2 * limits.registerRate, JOIN_BURST)) : null;
 const spliceBudgets = limits.spliceRate > 0 ? new AddressBudgets(limits.spliceRate * 1024) : null;
@@ -1322,7 +1251,7 @@ async function onBytes(entry, bytes) {
   if (!req) { refuse(entry, 400); return; }
   // Charge the socket to the client its headers name before anything else can refuse or
   // end it: a refused or plain request from a trusted proxy lingers too, and must not
-  // hold only the relay-wide cap while its own address has a free share.
+  // count only under maxConns while its own address has a free share.
   const ip = clientIp(req.headers, entry.ip);
   if (ip === null) { refuse(entry, 400, "invalid proxy address chain"); return; }
   const addr = addressOf(ip);
