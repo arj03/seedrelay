@@ -72,6 +72,14 @@ function linkClose(id, graceful, refused = () => {}) {
 /** One line for the operator: the host prints a status that starts with a printable byte
  *  as it is. Never a key, a room or anything a client sent. */
 function log(line) { callRetried(N_STATUS, utf8Encode(line)); }
+let refusalLog = null, refusalsUnlogged = 0;
+/** A line about a refusal or a drop, which a client can cause as often as it likes. */
+function logRefusal(line) {
+  refusalLog ??= new Bucket(REFUSAL_LOG_RATE);
+  if (!refusalLog.spend(1)) { refusalsUnlogged++; return; }
+  log(refusalsUnlogged > 0 ? `${line} (and ${refusalsUnlogged} more not logged)` : line);
+  refusalsUnlogged = 0;
+}
 
 /** Host entropy, drawn a block at a time. */
 let pool = EMPTY, poolAt = 0;
@@ -356,6 +364,12 @@ const CLOSE_RESTART = 1012;
 const MAX_HEAD_BYTES = 16 * 1024;
 // A masked payload shorter than this is unmasked here; a longer one by the ws module.
 const UNMASK_HERE_BELOW = 128;
+// What a splice frame costs on top of its bytes under spliceRate, so a stream of tiny
+// frames, each parsed on its own, is metered for that work and not only for its size.
+const SPLICE_FRAME_COST = 512;
+// Lines about refusals and drops, which any client can cause, are logged at this rate
+// with two seconds of burst; the rest are counted, and the next line logged says how many.
+const REFUSAL_LOG_RATE = 8;
 
 const REFUSALS = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
   429: "Too Many Requests", 431: "Request Header Fields Too Large",
@@ -808,7 +822,7 @@ class ControlConn {
 
   /** Tear the socket down for `why`. */
   drop(why) {
-    log(`! dropped: ${why}`);
+    logRefusal(`! dropped: ${why}`);
     destroy(this.entry);
   }
 
@@ -824,13 +838,14 @@ class ControlConn {
     const id = toHex(idBytes);
     if (this.rooms.has(id)) return;
     let room = rooms.get(id) ?? null;
-    const refusal = this.rooms.size >= MAX_ROOMS_PER_CONN ? "rooms per socket"
+    // The rate is spent first, so a join refused for want of a seat is paid for too.
+    const refusal = joins && !joins.get(this.addr).spend(1) ? "join rate"
+      : this.rooms.size >= MAX_ROOMS_PER_CONN ? "rooms per socket"
       : !room && rooms.size >= limits.maxRooms ? `room table full (${rooms.size} rooms)`
       : room && room.conns.size >= limits.maxPerRoom ? "room full"
-      : room && room.seats(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap"
-      : joins && !joins.get(this.addr).spend(1) ? "join rate" : null;
+      : room && room.seats(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap" : null;
     if (refusal) {
-      log(`! refused join: ${refusal}`);
+      logRefusal(`! refused join: ${refusal}`);
       this.tellRooms(T_REFUSED, idBytes);
       return;
     }
@@ -994,6 +1009,8 @@ class SpliceEnd {
     this.metered = false;      // held until its address's budget recovers
     this.holdTimer = null;     // held until the far end drains, and gives up on one that does not
     this.out = null;           // what one chunk forwards, in order, while it is read
+    this.frames = 0;           // frames one chunk held, charged once it is read
+    this.pong = null;          // the payload of the last ping one chunk held, answered once
     this.ending = false;       // a close came through: both ends go once it is forwarded
     this.early = head.length > 0 ? head : null; // what came with the upgrade
     this.reader = new FrameReader(this, SPLICE_FRAMES);
@@ -1042,9 +1059,12 @@ class SpliceEnd {
     // Charged before anything goes on, so a chunk that ends the splice is paid for too.
     if (!alreadyMetered) this.meter(chunk.length);
     this.out = [];
+    this.frames = 0;
     const ok = this.reader.push(chunk);
-    const parts = this.out;
-    this.out = null;
+    const parts = this.out, pong = this.pong;
+    this.out = this.pong = null;
+    if (this.frames > 0) this.meter(this.frames * SPLICE_FRAME_COST);
+    if (pong && !this.mid) write(this.entry, encodeFrame(0xA, pong));
     try {
       for (let i = 0; i < parts.length; i++) {
         if (parts[i].key) parts[i] = await unmask(parts[i].piece, parts[i].key);
@@ -1115,6 +1135,7 @@ class SpliceEnd {
 
   /** A frame starts: the far end is mid-frame from now until `take` has written it whole. */
   head(b0, len) {
+    this.frames++;
     this.out.push(frameHead(b0, len));
     if (len > 0) this.far.mid = true;
   }
@@ -1122,12 +1143,14 @@ class SpliceEnd {
   data(piece, key) { this.out.push({ piece, key }); }
   end() {}
 
-  // Control frames stay on the hop: a ping is answered, a close ends both ends once
-  // forwarded. A control frame never comes inside a data frame, so a close goes out
-  // between whole frames, after what came before it.
+  // Control frames stay on the hop: a ping is answered, only the last of a chunk's as the
+  // WebSocket spec allows, and a close ends both ends once forwarded. A control frame never
+  // comes inside a data frame, so a close goes out between whole frames, after what came
+  // before it.
   control(opcode, payload) {
+    this.frames++;
     if (opcode === 0x9) {
-      if (!this.mid) write(this.entry, encodeFrame(0xA, payload));
+      this.pong = payload;
     } else if (opcode === 0x8) {
       this.out.push(encodeFrame(0x8, payload));
       this.ending = true;
@@ -1221,7 +1244,7 @@ function stun(msg, ipB, port) {
 function refuse(entry, status, note) {
   write(entry, utf8Encode(`HTTP/1.1 ${status} ${REFUSALS[status]}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`));
   endSoon(entry);
-  if (note) log(`! refused upgrade: ${note}`);
+  if (note) logRefusal(`! refused upgrade: ${note}`);
 }
 
 /** A TCP socket the host accepted, accounted before any HTTP header arrives. Trusted

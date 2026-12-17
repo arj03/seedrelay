@@ -106,10 +106,15 @@ encrypted end to end. A node dialing `ws://relay.example` registers just as one 
 - **Calls** are charged to the caller's address: as many waiting as `maxPerRoom`, at most
   8 splices to one key, and both ends of each splice count against the caller's
   `maxPerIp`, so calls can't spend the callee's share.
-- **Splices** are metered per address at `spliceRate` with two seconds of burst. Past it,
+- **Splices** are metered per address at `spliceRate` with two seconds of burst, each
+  frame counting 512 bytes more than it is, so tiny frames pay for being parsed. Past it,
   the address's splice sockets aren't read until the debt is paid, so a sender is slowed,
-  not dropped. Without it, two keys spliced together would be an unmetered pipe.
-- **Rooms.** One address may hold `maxPerRoomIp` seats in a room.
+  not dropped. Without it, two keys spliced together would be an unmetered pipe. Of the
+  pings one read holds, only the last is answered.
+- **Rooms.** One address may hold `maxPerRoomIp` seats in a room. A refused join spends
+  the join rate as an accepted one does.
+- **Logs.** Refusals and drops are logged at 8 a second with two seconds of burst; the
+  next line logged counts the rest.
 - **Addresses.** IPv6 clients are counted by their `/64` (`ipv6Prefix`). One address opens
   at most `registerRate` relay links a second, and joins rooms at the same rate with 32 at
   once, so an app that redials can join all its rooms again.

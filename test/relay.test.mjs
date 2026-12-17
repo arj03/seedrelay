@@ -443,6 +443,17 @@ test("splice control frames stay on the hop, and a close ends both ends", async 
   assert.equal(sc.destroyed && sd.destroyed, true, "an oversize control frame fails the splice");
 });
 
+test("a splice's frames are metered as well as its bytes, and a chunk's pings get one pong", async () => {
+  const f = await fixture(["--splice-rate", "1"]), [sa, sb] = await f.splice(await f.member(), await f.member());
+  await sa.data(Buffer.concat(Array.from({ length: 3 }, (_, i) => frame(9, Buffer.from([i])))));
+  assert.deepEqual(serverFrames(sa).filter((x) => x.opcode === 0xA).map((x) => [...x.payload]), [[2]], "the last ping is answered");
+  assert.equal(sa.paused, false, "within the two-second burst");
+  await sa.data(Buffer.concat([frame(2), frame(2)]));
+  assert.equal(sa.paused, true, "five tiny frames are past it");
+  assert.equal(sa.closed, false);
+  assert.equal(serverFrames(sb).length, 2, "what it sent was forwarded");
+});
+
 test("one end closing ends the other, and an unjoined call expires", async () => {
   const f = await fixture(), a = await f.member(), b = await f.member();
   const [sa, sb] = await f.splice(a, b);
@@ -891,6 +902,29 @@ test("an address joins rooms at the registration rate, so leaving and joining ag
   await f.advance(1000);
   await app.send(joinRoom("room"));
   assert.equal(ofType(seated, 0x03).length, 33, "and the rate refills");
+});
+
+test("a join refused for want of a seat still spends the join rate", async () => {
+  const f = await fixture(["--register-rate", "1", "--max-per-room", "1"]);
+  const seated = await f.roomMember({}, identity(), "192.0.2.7");
+  const app = await f.roomMember({ room: null });
+  for (let i = 0; i < 32; i++) await app.send(joinRoom("room"));
+  assert.equal(ofType(app, 0x07).length, 32, "a full room refuses each");
+  await seated.destroy();
+  await app.send(joinRoom("room"));
+  assert.equal(ofType(app, 0x07).length, 33, "and the refusals spent the address's joins");
+  await f.advance(1000);
+  await app.send(joinRoom("room"));
+  assert.equal(ofType(app, 0x07).length, 33, "until the rate refills");
+});
+
+test("refusals any client can cause are logged at a bounded rate, and the rest counted", async () => {
+  const f = await fixture();
+  for (let i = 0; i < 30; i++) await f.join({ headers: { origin: "https://elsewhere.test" } });
+  assert.equal(f.logs.filter((line) => line.includes("origin not allowed")).length, 16, "two seconds' worth");
+  await f.advance(1000);
+  await f.join({ headers: { origin: "https://elsewhere.test" } });
+  assert.match(f.logs.at(-1), /origin not allowed \(and 14 more not logged\)/);
 });
 
 test("closing the relay tells every socket it is restarting", async () => {
