@@ -116,7 +116,10 @@ encrypted end to end. A node dialing `ws://relay.example` registers just as one 
 - **Logs.** Refusals and drops are logged at 8 a second with two seconds of burst; the
   next line logged counts the rest.
 - **Addresses.** IPv6 clients are counted by their `/64` (`ipv6Prefix`). One address opens
-  at most `registerRate` relay links a second, and joins rooms at the same rate with 32 at
+  16 sockets a second, with two seconds or `maxPerIp` of them at once, whichever is more,
+  refused ones included; a trusted proxy's client is charged once its headers name it, and
+  a splice socket is its caller's connect, as its socket is. One address opens at most
+  `registerRate` relay links a second, and joins rooms at the same rate with 32 at
   once, so an app that redials can join all its rooms again.
 
 | Incoming traffic | Sustained limit, two seconds of burst |

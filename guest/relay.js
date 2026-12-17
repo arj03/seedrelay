@@ -183,6 +183,9 @@ class Bucket {
     return true;
   }
 
+  /** Give `n` back, up to the burst. */
+  refund(n) { this.tokens = Math.min(this.burst, this.refill() + n); }
+
   /** Take `n` whatever is left, into debt if need be. */
   charge(n) {
     this.refill();
@@ -370,6 +373,10 @@ const SPLICE_FRAME_COST = 512;
 // Lines about refusals and drops, which any client can cause, are logged at this rate
 // with two seconds of burst; the rest are counted, and the next line logged says how many.
 const REFUSAL_LOG_RATE = 8;
+// Sockets an address opens a second, with two seconds or its share of sockets at once,
+// whichever is more: what the relay does before it knows what a socket is for (its head,
+// a refusal) is paid for by this.
+const CONNECT_RATE = 16;
 
 const REFUSALS = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
   429: "Too Many Requests", 431: "Request Header Fields Too Large",
@@ -597,10 +604,12 @@ class FrameReader {
 
 // ─── sockets ─────────────────────────────────────────────────────────────
 //
-// Every link the host hands over, by its id: `{ id, ip, account, timer, conn, head,
-// closed }`, the address it connects from, the address it is charged to (none for a
-// trusted proxy before its client is known), its handshake deadline, its ControlConn or
-// SpliceEnd once upgraded, the upgrade request read so far, and whether it is gone.
+// Every link the host hands over, by its id: `{ id, ip, account, connected, timer, conn,
+// head, headLen, headEnd, closed }`, the address it connects from, the address it is
+// charged to and the one its connect was (none for a trusted proxy before its client is
+// known), its handshake deadline, its
+// ControlConn or SpliceEnd once upgraded, the chunks of the upgrade request read so far,
+// their length, how much of `\r\n\r\n` they end in, and whether it is gone.
 // `charges` counts sockets by address.
 const conns = new Map();
 const charges = new Map();
@@ -634,7 +643,7 @@ function gone(entry, lingering = false) {
   }
   if (entry.closed) return;
   entry.closed = true;
-  entry.head = EMPTY;
+  entry.head = [];
   cancel(entry.timer);
   entry.conn?.onClose();
 }
@@ -1195,6 +1204,7 @@ class SpliceEnd {
 const registrations = limits.registerRate > 0 ? new AddressBudgets(limits.registerRate) : null;
 const joins = limits.registerRate > 0 ? new AddressBudgets(limits.registerRate, Math.max(2 * limits.registerRate, JOIN_BURST)) : null;
 const spliceBudgets = limits.spliceRate > 0 ? new AddressBudgets(limits.spliceRate * 1024) : null;
+const connects = new AddressBudgets(CONNECT_RATE, Math.max(2 * CONNECT_RATE, limits.maxPerIp));
 const stunBudgets = new AddressBudgets(STUN_RATE);
 const stunNewAddresses = new Bucket(STUN_NEW_RATE);
 
@@ -1251,12 +1261,16 @@ function refuse(entry, status, note) {
  *  proxies share the global cap here; their forwarded clients are charged once their
  *  headers name them. */
 function opened(id, remote) {
-  const ip = normalizeIp(remote) ?? "unknown";
-  const entry = { id, ip, account: null, timer: null, conn: null, head: EMPTY, closed: false };
-  if (conns.size >= limits.maxConns || (!proxies.has(ip) && !bill(entry, addressOf(ip)))) {
+  const ip = normalizeIp(remote) ?? "unknown", addr = proxies.has(ip) ? null : addressOf(ip);
+  const entry = { id, ip, account: null, connected: addr, timer: null, conn: null, head: [], headLen: 0, headEnd: 0, closed: false };
+  if (conns.size >= limits.maxConns) { linkClose(id, false); return; }
+  // The rate is spent first, so a socket refused for the address's share pays too.
+  if (addr !== null && !connects.get(addr).spend(1)) {
+    logRefusal("! refused connection: connect rate");
     linkClose(id, false);
     return;
   }
+  if (addr !== null && !bill(entry, addr)) { linkClose(id, false); return; }
   conns.set(id, entry);
   entry.timer = later(HANDSHAKE_TIMEOUT_MS, () => destroy(entry));
 }
@@ -1264,13 +1278,29 @@ function opened(id, remote) {
 /** Bytes on a socket: the upgrade request until it is whole, then frames. */
 async function onBytes(entry, bytes) {
   if (entry.conn) { await entry.conn.onData(bytes); return; }
-  const head = entry.head.length > 0 ? concatBytes([entry.head, bytes]) : bytes.slice();
-  const end = indexOfHeadEnd(head, Math.max(0, entry.head.length - 3));
-  // The head's size, whether it ends in this chunk or not.
-  if ((end < 0 ? head.length : end + 4) > MAX_HEAD_BYTES) { refuse(entry, 431); return; }
-  if (end < 0) { entry.head = head; return; }
-  entry.head = EMPTY;
-  const req = parseRequest(latin1(head.subarray(0, end)));
+  // Each byte is looked at once and copied at most twice, however the head is split:
+  // the chunks are kept apart and joined once it ends, and the search for its end goes on
+  // from what of `\r\n\r\n` the chunk before ended in. Nothing past the limit is looked at.
+  const room = Math.min(bytes.length, MAX_HEAD_BYTES - entry.headLen);
+  let matched = entry.headEnd, end = -1;
+  for (let i = 0; i < room; i++) {
+    const b = bytes[i];
+    matched = b === HEAD_END[matched] ? matched + 1 : b === 13 ? 1 : 0;
+    if (matched === 4) { end = i + 1; break; }
+  }
+  if (end < 0) {
+    if (room < bytes.length) { refuse(entry, 431); return; }
+    entry.head.push(bytes.slice());
+    entry.headLen += bytes.length;
+    entry.headEnd = matched;
+    return;
+  }
+  // Without its `\r\n\r\n`, which may have begun in an earlier chunk.
+  const head = concatBytes([...entry.head, bytes.subarray(0, end)]).subarray(0, entry.headLen + end - 4);
+  const rest = bytes.slice(end);
+  entry.head = [];
+  entry.headLen = entry.headEnd = 0;
+  const req = parseRequest(latin1(head));
   if (!req) { refuse(entry, 400); return; }
   // Charge the socket to the client its headers name before anything else can refuse or
   // end it: a refused or plain request from a trusted proxy lingers too, and must not
@@ -1279,6 +1309,10 @@ async function onBytes(entry, bytes) {
   if (ip === null) { refuse(entry, 400, "invalid proxy address chain"); return; }
   const addr = addressOf(ip);
   if (!bill(entry, addr)) { refuse(entry, 429, "per-ip cap"); return; }
+  if (entry.connected === null) {
+    entry.connected = addr;
+    if (!connects.get(addr).spend(1)) { refuse(entry, 429, "connect rate"); return; }
+  }
   if (!req.upgrade) {
     // A plain HTTP request: say what this is, and close.
     const body = utf8Encode("seedrelay: connect a WebSocket to ws://<host>:<port>/v1/\n");
@@ -1287,15 +1321,18 @@ async function onBytes(entry, bytes) {
     endSoon(entry);
     return;
   }
-  await upgrade(entry, req, head.subarray(end + 4), addr);
+  await upgrade(entry, req, rest, addr);
 }
 
-/** Where `\r\n\r\n` starts in `b`, looking from `from`; -1 if it is not there. */
-function indexOfHeadEnd(b, from) {
-  for (let i = from; i + 3 < b.length; i++) {
-    if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) return i;
-  }
-  return -1;
+const HEAD_END = [13, 10, 13, 10];
+
+/** `s` from `from` without the spaces and tabs around it, in one pass: a regex anchored
+ *  at the end retries from every space, quadratic in a header of them. */
+function trimOws(s, from) {
+  let a = from, b = s.length;
+  while (a < b && (s[a] === " " || s[a] === "\t")) a++;
+  while (b > a && (s[b - 1] === " " || s[b - 1] === "\t")) b--;
+  return s.slice(a, b);
 }
 
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
@@ -1313,7 +1350,7 @@ function parseRequest(text) {
     if (colon <= 0 || /[\0-\x08\n-\x1f\x7f]/.test(line)) return null;
     const name = line.slice(0, colon).toLowerCase();
     if (!TOKEN.test(name)) return null;
-    const value = line.slice(colon + 1).replace(/^[ \t]+|[ \t]+$/g, "");
+    const value = trimOws(line, colon + 1);
     if (!(name in headers)) headers[name] = value;
     else if (name !== "host") headers[name] += ", " + value;
   }
@@ -1380,6 +1417,12 @@ async function upgrade(entry, req, head, addr) {
       return;
     }
     if (!bill(entry, waiting.splice.from)) { refuse(entry, 429, "per-ip cap"); return; }
+    // The socket's connect is the caller's too: a callee does not choose its calls.
+    if (entry.connected !== waiting.splice.from) {
+      connects.get(entry.connected).refund(1);
+      connects.get(waiting.splice.from).charge(1);
+      entry.connected = waiting.splice.from;
+    }
     if (!(await accept(entry, key))) return;
     // The splice may have expired, or the end been taken, while the accept was made.
     if (waiting.splice.over || waiting.splice.ends[waiting.role]) { destroy(entry); return; }

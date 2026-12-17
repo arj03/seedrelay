@@ -302,6 +302,47 @@ test("a plain HTTP request is told to upgrade, and a malformed one is refused", 
   assert.equal(slow.destroyed, true, "a head that never ends is given up on");
 });
 
+/** An upgrade request's text, with `pad` as one more header. */
+const upgradeText = (pad = "") => "GET /v1/ HTTP/1.1\r\nHost: relay.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+  `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_KEY}\r\n${pad}\r\n`;
+
+test("a head is read whole however it is split, and what follows it is the first frame", async () => {
+  const f = await fixture(), text = Buffer.from(upgradeText());
+  const byByte = await f.tcp();
+  for (const b of text) await byByte.data(Buffer.of(b));
+  assert.equal(status(byByte), 101, "a byte at a time");
+  for (let cut = 1; cut <= 4; cut++) {
+    const s = await f.tcp();
+    await s.data(text.subarray(0, text.length - cut));
+    await s.data(Buffer.concat([text.subarray(text.length - cut), frame(9, Buffer.from("p"))]));
+    assert.equal(status(s), 101, `the end split ${cut} bytes from its last`);
+    assert.deepEqual(serverFrames(s).filter((x) => x.opcode === 0xA).map((x) => x.payload.toString()), ["p"],
+      "the ping that came with the end is answered");
+  }
+  const exact = await f.tcp();
+  await exact.data(Buffer.from(upgradeText(`X-Pad: ${"A".repeat(16 * 1024 - Buffer.byteLength(upgradeText("X-Pad: \r\n")))}\r\n`)));
+  assert.equal(status(exact), 101, "a head of exactly the limit is read");
+  const full = await f.tcp();
+  await full.data(Buffer.alloc(8 * 1024, 0x41));
+  await full.data(Buffer.alloc(8 * 1024, 0x41));
+  assert.equal(full.writes.length, 0, "an unended head of exactly the limit is still waited on");
+  await full.data(Buffer.from("\r\n\r\n"));
+  assert.equal(status(full), 431, "and refused once a byte more comes, even the end");
+});
+
+test("header values lose the spaces and tabs around them, in time linear in their length", async () => {
+  const f = await fixture();
+  const padded = await f.tcp();
+  await padded.data(Buffer.from(upgradeText().replace(`: ${WS_KEY}`, `: \t ${WS_KEY} \t `)));
+  assert.equal(status(padded), 101);
+  // A run of spaces inside a value made the old trim regex retry from each one: about
+  // 300 ms for a head this size, against well under a millisecond now.
+  const spaces = await f.tcp(), t = performance.now();
+  await spaces.data(Buffer.from(upgradeText(`X-Pad: a${" ".repeat(15 * 1024)}b\r\n`)));
+  assert.equal(status(spaces), 101);
+  assert.ok(performance.now() - t < 50, `took ${(performance.now() - t).toFixed(1)} ms`);
+});
+
 test("text frames drop a relay link, and so do records the wire has no use for", async () => {
   for (const bytes of [frame(1, Buffer.from("hi")), frame(2, Buffer.alloc(0))]) {
     const f = await fixture(), s = await f.join();
@@ -524,6 +565,50 @@ test("both ends of a splice are charged to the caller's address, so calls cannot
   const [, second] = await f.splice(attacker, victim, { callerAddress: X, calleeAddress: V });
   assert.equal(status(second), 429, "the caller's address is full, so the callee's end is refused");
   for (let i = 0; i < 3; i++) assert.equal((await f.join({}, V)).closed, false, "the callee's address keeps its whole share");
+});
+
+/** Open `n` sockets from `address`, each closed by its client at once: how many the relay took. */
+async function connectMany(f, n, address) {
+  let taken = 0;
+  for (let i = 0; i < n; i++) {
+    const s = await f.tcp(address);
+    if (!s.destroyed) taken++;
+    await s.destroy();
+  }
+  return taken;
+}
+
+test("an address opens sockets at the connect rate, so what the relay does before a head is paid for", async () => {
+  const A = "192.0.2.5", f = await fixture();
+  assert.equal(await connectMany(f, 80, A), 72, "its share of sockets at once, even closed as soon as opened");
+  assert.ok(f.logs.some((line) => line.includes("refused connection: connect rate")));
+  assert.equal(await connectMany(f, 1, "192.0.2.6"), 1, "another address is not held up");
+  await f.advance(1000);
+  assert.equal(await connectMany(f, 20, A), 16, "then 16 a second");
+  const g = await fixture(["--max-per-ip", "1"]);
+  assert.equal(await connectMany(g, 40, A), 32, "two seconds' worth when its share is smaller");
+});
+
+test("a callee's splice socket is a connect of its caller's, so calls cannot spend the callee's rate", async () => {
+  const V = "192.0.2.1", X = "192.0.2.2", f = await fixture(["--max-per-ip", "40"]);
+  const victim = await f.member({}, identity(), V), attacker = await f.member({}, identity(), X);
+  for (let i = 0; i < 8; i++) await f.splice(attacker, victim, { callerAddress: X, calleeAddress: V });
+  // The victim's registration is its one connect; its 8 callee ends were the attacker's.
+  assert.equal(await connectMany(f, 40, V), 39, "the callee keeps the rest of its burst");
+  assert.equal(await connectMany(f, 40, X), 40 - 1 - 2 * 8, "and the caller paid for both ends of each call");
+});
+
+test("a trusted proxy's clients each pay their own connect rate", async () => {
+  const f = await fixture(["--trusted-proxy", "127.0.0.1"]);
+  const via = async (client) => {
+    const s = await f.tcp("127.0.0.1");
+    await s.data(Buffer.from(`GET / HTTP/1.1\r\nHost: relay.test\r\nX-Forwarded-For: ${client}\r\n\r\n`));
+    await s.finish();
+    return status(s);
+  };
+  for (let i = 0; i < 72; i++) assert.equal(await via("192.0.2.7"), 426);
+  assert.equal(await via("192.0.2.7"), 429, "a forwarded client past its rate");
+  assert.equal(await via("192.0.2.8"), 426, "while the proxy's other clients are not held up");
 });
 
 test("splices take at most their share of the relay, so nodes can still register", async () => {
