@@ -12,7 +12,8 @@ The settings named here are the `relay.json` keys in the [README](../README.md#s
 
 The first segment names the wire version; any other path gets `404`. A splice ticket
 nobody was given gets `404`, a second socket for one ticket `409`, and a plain HTTP
-request `426 Upgrade Required`.
+request `426 Upgrade Required`. A call and its splice socket come on two connections, so a
+ticket the relay has not heard of waits a second for its call before that `404`.
 
 ## The wire
 

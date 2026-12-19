@@ -352,6 +352,9 @@ const MAX_SOCKET_BACKLOG = 256 * 1024;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 // How long a call waits for both of its splice sockets.
 const SPLICE_WAIT_MS = 10_000;
+// How long a splice socket waits for its call: they come on two connections, so the socket
+// may be here first.
+const CALL_WAIT_MS = 1000;
 // How long a sender may stay paused on a far end that does not drain. A paused socket is
 // not pinged, since it cannot read the pong, so this is what reaps a dead receiver.
 const SPLICE_HOLD_MS = 2 * 60_000;
@@ -873,12 +876,17 @@ class ControlConn {
   }
 
   async call(to, ticket) {
-    const callee = routeFor(toHex(to));
+    const callee = routeFor(toHex(to)), hex = toHex(ticket);
     // No such key here, the caller's own, too many calls from this address, or a ticket
     // already in use: the caller learns now instead of waiting its splice socket out.
     const splice = callee && callee.key !== this.key ? await openSplice(this, callee.key, ticket) : null;
-    if (!splice) { this.record(R_UNREACHABLE, to, ticket); return; }
-    callee.record(R_CALL, this.pk, fromHex(splice.calleeTicket));
+    if (splice) callee.record(R_CALL, this.pk, fromHex(splice.calleeTicket));
+    else {
+      refused.add(hex);
+      later(CALL_WAIT_MS, () => refused.delete(hex));
+      this.record(R_UNREACHABLE, to, ticket);
+    }
+    early.get(hex)?.();
   }
 
   beat() {
@@ -930,6 +938,8 @@ function unroute(conn) {
 // makes its callee open a socket and run a handshake.
 const MAX_SPLICES_PER_CALLEE = 8;
 const pending = new Map();    // ticket hex to `{ splice, role }` until joined or expired
+const refused = new Set();    // tickets of calls just refused, whose sockets need not wait
+const early = new Map();      // ticket hex to what goes on with a socket here before its call
 const callsFrom = new Map();  // caller address to its calls waiting
 const splicesTo = new Map();  // caller address and callee key to their splices, waiting or joined
 let spliceSockets = 0;        // upgraded splice sockets, against their SPLICE_SHARE
@@ -1384,7 +1394,8 @@ function clientIp(headers, ip) {
   return ip;
 }
 
-async function upgrade(entry, req, head, addr) {
+/** `waited` is whether a splice socket has waited for its call. */
+async function upgrade(entry, req, head, addr, waited = false) {
   const key = req.headers["sec-websocket-key"];
   if (req.method !== "GET" || req.headers.upgrade.toLowerCase() !== "websocket" ||
       req.headers["sec-websocket-version"] !== "13" || !/^[A-Za-z0-9+/]{22}==$/.test(key ?? "")) {
@@ -1409,7 +1420,21 @@ async function upgrade(entry, req, head, addr) {
 
   if (target.splice !== null) {
     // A splice socket needs a ticket a call handed out, and is charged to its caller.
+    if (early.has(target.splice)) { refuse(entry, 409, "splice end already taken"); return; }
     const waiting = pending.get(target.splice);
+    if (!waiting && !waited && !refused.has(target.splice)) {
+      // Not read meanwhile, and gone on with once the call is here, or is not in time.
+      linkPause(entry.id, true);
+      const timer = later(CALL_WAIT_MS, () => early.get(target.splice)());
+      early.set(target.splice, () => {
+        cancel(timer);
+        early.delete(target.splice);
+        if (entry.closed) return;
+        linkPause(entry.id, false);
+        void upgrade(entry, req, head, addr, true);
+      });
+      return;
+    }
     if (!waiting) { refuse(entry, 404, "no such splice"); return; }
     if (waiting.splice.ends[waiting.role]) { refuse(entry, 409, "splice end already taken"); return; }
     if (spliceSockets >= Math.floor(limits.maxConns * SPLICE_SHARE)) {

@@ -427,9 +427,32 @@ test("a call rings only the callee, with a ticket of its own, and joins the two 
   assert.deepEqual(serverFrames(sb).map((x) => x.payload.toString()), ["msg1"], "what came early is forwarded");
   await sb.data(frame(2, Buffer.from("msg2")));
   assert.deepEqual(serverFrames(sa).at(-1).payload.toString(), "msg2");
-  assert.equal(status(await f.join({ path: splicePath(hex) })), 404, "a joined splice's tickets are spent");
-  assert.equal(status(await f.join({ path: splicePath("00".repeat(16)) })), 404, "a ticket nobody was given is refused");
+  const late = async (path) => {
+    const s = await f.join({ path });
+    await f.advance(1000);
+    return status(s);
+  };
+  assert.equal(await late(splicePath(hex)), 404, "a joined splice's tickets are spent");
+  assert.equal(await late(splicePath("00".repeat(16))), 404, "a ticket nobody was given is refused");
   assert.equal(status(await f.join({ path: "/v1/?splice=zz" })), 400, "a malformed ticket is refused");
+});
+
+test("a splice socket here before its call waits for it, and goes once the call is refused", async () => {
+  const f = await fixture(), a = await f.member(), b = await f.member();
+  for (const [to, code] of [[b.id.pk, 101], [identity().pk, 404]]) {
+    const ticket = randomBytes(16);
+    const early = await f.join({ path: splicePath(ticket.toString("hex")) });
+    await f.advance(100);
+    assert.equal(early.writes.length, 0, "no answer yet");
+    assert.equal(status(await f.join({ path: splicePath(ticket.toString("hex")) })), 409, "a waiting socket holds its ticket's end");
+    await a.send(call(to, ticket));
+    await waitFor(() => early.writes.length);
+    assert.equal(status(early), code);
+  }
+  // The call of a key that is not here is refused first, as it mostly is: its socket too.
+  const ticket = randomBytes(16);
+  await a.send(call(identity().pk, ticket));
+  assert.equal(status(await f.join({ path: splicePath(ticket.toString("hex")) })), 404);
 });
 
 test("an unknown callee, the caller's own key or a reused ticket is unreachable at once", async () => {
@@ -503,7 +526,9 @@ test("one end closing ends the other, and an unjoined call expires", async () =>
   await sa.destroy();
   assert.equal(sb.ended, true);
   await f.advance(10_000);
-  assert.equal(status(await f.join({ path: splicePath(t2.toString("hex")) })), 404, "the call expired unjoined");
+  const late = await f.join({ path: splicePath(t2.toString("hex")) });
+  await f.advance(1000);
+  assert.equal(status(late), 404, "the call expired unjoined");
 });
 
 test("a splice that ends with its upgrade gives back its sockets and its call", async () => {
