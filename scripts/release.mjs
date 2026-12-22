@@ -30,7 +30,7 @@ run("npm", "test");
 const notes = `Built with seedkernel ${kernelVersion}. A native node runs \`relay.skb\` with a seedkernel binary from that release or later:
 
 \`\`\`sh
-seedkernel --transport relay.skb --key relay-id.key --listen ws=0.0.0.0:8080 --transport-config relay.json
+seedkernel --transport relay.skb --key relay-id.key --listen 127.0.0.1:8080 --transport-config relay.json
 \`\`\`
 `;
 run("git", "tag", "-f", tag);

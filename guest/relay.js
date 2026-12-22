@@ -850,12 +850,14 @@ class ControlConn {
     const id = toHex(idBytes);
     if (this.rooms.has(id)) return;
     let room = rooms.get(id) ?? null;
+    // A key seated here already, by a link not yet known to be dead, say, takes no new place.
+    const newcomer = !room?.holds(this.key);
     // The rate is spent first, so a join refused for want of a seat is paid for too.
     const refusal = joins && !joins.get(this.addr).spend(1) ? "join rate"
       : this.rooms.size >= MAX_ROOMS_PER_CONN ? "rooms per socket"
       : !room && rooms.size >= limits.maxRooms ? `room table full (${rooms.size} rooms)`
-      : room && room.conns.size >= limits.maxPerRoom ? "room full"
-      : room && room.seats(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap" : null;
+      : room && newcomer && room.conns.size >= limits.maxPerRoom ? "room full"
+      : room && newcomer && room.seats(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap" : null;
     if (refusal) {
       logRefusal(`! refused join: ${refusal}`);
       this.tellRooms(T_REFUSED, idBytes);
@@ -1273,14 +1275,16 @@ function refuse(entry, status, note) {
 function opened(id, remote) {
   const ip = normalizeIp(remote) ?? "unknown", addr = proxies.has(ip) ? null : addressOf(ip);
   const entry = { id, ip, account: null, connected: addr, timer: null, conn: null, head: [], headLen: 0, headEnd: 0, closed: false };
-  if (conns.size >= limits.maxConns) { linkClose(id, false); return; }
   // The rate is spent first, so a socket refused for the address's share pays too.
-  if (addr !== null && !connects.get(addr).spend(1)) {
-    logRefusal("! refused connection: connect rate");
+  const refusal = conns.size >= limits.maxConns ? "relay full"
+    : addr === null ? null
+    : !connects.get(addr).spend(1) ? "connect rate"
+    : !bill(entry, addr) ? "per-ip cap" : null;
+  if (refusal) {
+    logRefusal(`! refused connection: ${refusal}`);
     linkClose(id, false);
     return;
   }
-  if (addr !== null && !bill(entry, addr)) { linkClose(id, false); return; }
   conns.set(id, entry);
   entry.timer = later(HANDSHAKE_TIMEOUT_MS, () => destroy(entry));
 }
@@ -1423,14 +1427,14 @@ async function upgrade(entry, req, head, addr, waited = false) {
     if (early.has(target.splice)) { refuse(entry, 409, "splice end already taken"); return; }
     const waiting = pending.get(target.splice);
     if (!waiting && !waited && !refused.has(target.splice)) {
-      // Not read meanwhile, and gone on with once the call is here, or is not in time.
+      // Gone on with once the call is here, or is not in time. Not read until it is a splice's
+      // end, which resumes it: what came sooner would be read as another request.
       linkPause(entry.id, true);
       const timer = later(CALL_WAIT_MS, () => early.get(target.splice)());
       early.set(target.splice, () => {
         cancel(timer);
         early.delete(target.splice);
         if (entry.closed) return;
-        linkPause(entry.id, false);
         void upgrade(entry, req, head, addr, true);
       });
       return;

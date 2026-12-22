@@ -165,8 +165,8 @@ server.maxConnections = MAX_CONNS;
 server.headersTimeout = HEADERS_TIMEOUT_MS;
 server.requestTimeout = REQUEST_TIMEOUT_MS;
 
-// The upgrade request goes to the relay as it came, Host included, since that is the name
-// registrations are signed for. The relay answers it, refusals too.
+// The upgrade request goes to the relay as it came, but for X-Forwarded-For. The relay
+// answers it, refusals too.
 server.on("upgrade", (req, sock, head) => {
   if (!req.url.startsWith("/v1/")) { sock.destroy(); return; }
   const lines = [`${req.method} ${req.url} HTTP/1.1`];

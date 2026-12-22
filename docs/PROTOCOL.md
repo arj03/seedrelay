@@ -47,8 +47,9 @@ A tell carries rooms, which the node's transport passes to and from the app unre
 - **Rooms.** A link joins up to 16 rooms by id. `rooms.mjs` makes the id as SHA-256 of
   `"seedrelay-room-v1\0" ‖ name`, so the relay never learns names. A join gets the
   room's other keys in one `members` message, then `joined` and `left` as keys come and
-  go; two links with one key are one member. A join with no seat is `refused`, and the link
-  stays registered. A room exists while anyone is in it.
+  go; two links with one key are one member, so a node that redials is never short of a seat
+  its old link still holds. A join with no seat is `refused`, and the link stays registered.
+  A room exists while anyone is in it.
 - **Calls.** `call` sends `incoming` to the callee's link only, with a ticket of the
   relay's own, or answers `unreachable` when the key isn't registered, is the caller's own,
   the ticket is in use, or the caller has too many calls waiting. Each end then opens

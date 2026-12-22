@@ -1,34 +1,18 @@
+// The relay bundle in a realm of its own (harness.mjs), and the command line.
+
 import test from "node:test";
 import assert from "node:assert/strict";
-import { once } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { request } from "node:http";
-import { spawn, spawnSync } from "node:child_process";
-import { createSocket } from "node:dgram";
-import { setTimeout as sleep } from "node:timers/promises";
-import { bootShell } from "seedkernel-wasm/shell-core";
-import { nodeChannels } from "seedkernel-wasm/shell-node";
-import { transportBundleBytes } from "seedkernel-wasm/transport-bundle";
-import { OpArgs } from "seedkernel-wasm/op-frame";
+import { spawnSync } from "node:child_process";
 import { parseOptions } from "../relay.mjs";
-import { checkRoomProof, roomClient, roomId as roomIdOf, roomProof } from "../rooms.mjs";
 import { relayRealm } from "./harness.mjs";
-import { identity, relayLink, sodium } from "./channel.mjs";
+import { identity, relayLink } from "./channel.mjs";
+import { binding, mapped, waitFor } from "./util.mjs";
 
 const SERVER = fileURLToPath(new URL("../server.mjs", import.meta.url));
 const WS_KEY = "AAAAAAAAAAAAAAAAAAAAAA==";
 const SECRET = "11".repeat(32), OTHER_SECRET = "22".repeat(32);
-
-/** Resolves once `pred()` holds, or throws after `ms`: the relay answers a msg1 only once
- *  the ML-KEM module has, which is real time, not the harness clock. */
-async function waitFor(pred, ms = 5000) {
-  const end = Date.now() + ms;
-  while (!pred()) {
-    if (Date.now() > end) throw new Error("waitFor: timed out");
-    await sleep(2);
-  }
-}
 
 /** A relay (test/harness.mjs) with the sockets the tests open on it. */
 async function fixture(args = []) {
@@ -455,6 +439,19 @@ test("a splice socket here before its call waits for it, and goes once the call 
   assert.equal(status(await f.join({ path: splicePath(ticket.toString("hex")) })), 404);
 });
 
+test("what comes behind an early splice socket's request is read once it is joined, not as another request", async () => {
+  const f = await fixture(), a = await f.member(), b = await f.member(), c = await f.member();
+  const ticket = randomBytes(16), other = randomBytes(16);
+  await a.send(call(c.id.pk, other));
+  const early = await f.join({ path: splicePath(ticket.toString("hex")) });
+  await f.upgrade(early, { path: splicePath(other.toString("hex")) });
+  await a.send(call(b.id.pk, ticket));
+  assert.equal(status(await f.join({ path: splicePath(calleeTicket(b)) })), 101);
+  assert.equal(early.writes.filter((w) => w.includes("101 Switching")).length, 1, "upgraded once");
+  assert.equal(early.destroyed, true, "a request is no frame");
+  assert.equal(status(await f.join({ path: splicePath(other.toString("hex")) })), 101, "the other call still waits for its socket");
+});
+
 test("an unknown callee, the caller's own key or a reused ticket is unreachable at once", async () => {
   const f = await fixture();
   const a = await f.member(), b = await f.member(), ticket = randomBytes(16);
@@ -666,21 +663,6 @@ test("a splice ended gracefully keeps its place in the splice share until its so
   assert.equal(typed(newcomer)[0]?.[0], 0x01);
 });
 
-/** A STUN Binding request with `txid`. */
-const binding = (txid = randomBytes(12)) => Buffer.concat([Buffer.from([0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]), txid]);
-/** The address and port a Binding response's XOR-MAPPED-ADDRESS names. */
-function mapped(res) {
-  res = Buffer.from(res);
-  assert.equal(res.readUInt16BE(0), 0x0101);
-  assert.equal(res.readUInt16BE(20), 0x0020);
-  const port = res.readUInt16BE(26) ^ 0x2112;
-  const bytes = Buffer.from(res.subarray(28).map((b, i) => b ^ res[4 + i]));
-  if (res[25] === 1) return [[...bytes].join("."), port];
-  const groups = [];
-  for (let i = 0; i < 16; i += 2) groups.push(bytes.readUInt16BE(i).toString(16));
-  return [groups.join(":"), port];
-}
-
 test("STUN: a Binding request learns the address it came from, and nothing else is answered", async () => {
   const f = await fixture(), txid = randomBytes(12);
   await f.tcp();
@@ -731,6 +713,18 @@ test("one address takes only a few of a room's seats: past them a join is refuse
   assert.equal(third.closed, false, "and stays registered");
   assert.equal(ofType(await f.roomMember({}, identity(), "192.0.2.7"), 0x07).length, 0, "another address still fits");
   assert.equal(ofType(await f.roomMember({ room: "other" }), 0x07).length, 0, "and the address fits in another room");
+});
+
+test("a key seated in a full room gets its seat again on a new link, and no other key does", async () => {
+  for (const cap of ["--max-per-room", "--max-per-room-ip"]) {
+    const f = await fixture([cap, "2"]), a = await f.roomMember(), b = await f.roomMember();
+    // b's network went, and its old link has not missed its pong yet.
+    const again = await f.roomMember({}, b.id);
+    assert.deepEqual(typed(again).at(-1), roomFrame(0x02, "room", a.id.pk), cap);
+    assert.deepEqual(typed(await f.roomMember()).at(-1), roomFrame(0x07, "room"), cap);
+    await b.destroy();
+    assert.equal(ofType(a, 0x04).length, 0, "the old link's end is not b leaving");
+  }
 });
 
 test("splice traffic is metered per address: past its budget a sender is paused, not cut", async () => {
@@ -940,6 +934,7 @@ test("TCP caps cover incomplete handshakes and release slots on close", async ()
   assert.equal((await f.tcp("192.0.2.1")).closed, true);
   const second = await f.tcp("192.0.2.2");
   assert.equal((await f.tcp("192.0.2.3")).closed, true);
+  assert.deepEqual(f.logs, ["! refused connection: per-ip cap", "! refused connection: relay full"]);
   await first.destroy();
   const third = await f.tcp("192.0.2.3");
   assert.equal(third.closed, false);
@@ -1075,252 +1070,3 @@ test("a msg1 split across the upgrade head and later reads is answered", async (
   await waitFor(() => binary(s).length > 0);
   assert.ok(await ch.msg3(binary(s)[0]), "the relay's msg2 verifies under its key");
 });
-
-/** Run the bin on a free port with `args` and `env`, and none of this shell's RELAY_
- *  variables, until its banner is out and it has printed each of `more`: what it printed,
- *  the port it listens on, and its URL. */
-async function startRelay(t, args = [], env = {}, ...more) {
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("RELAY_")));
-  // STUN off unless asked for, so relays started one after another never race for 3478.
-  const stun = args.includes("--stun") ? [] : ["--stun", "off"];
-  const child = spawn(process.execPath, [SERVER, "0", ...stun, ...args],
-    { env: { ...clean, ...env }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  t.after(() => child.kill());
-  const output = await new Promise((resolve, reject) => {
-    let output = "";
-    child.stdout.on("data", (data) => {
-      output += data;
-      if ([/heartbeat: /, ...more].every((re) => re.test(output))) resolve(output);
-    });
-    child.once("error", reject);
-    child.once("exit", (code) => reject(new Error(`server exited ${code}`)));
-  });
-  const [url, port] = /listening on (ws:\/\/[0-9a-f]{64}(?:\.[0-9a-f]{64})?@127\.0\.0\.1:(\d+))/.exec(output).slice(1);
-  return { output, port: Number(port), url };
-}
-
-/** A seedkernel node on real sockets, with the shipped transport, closed when `t` ends:
- *  `net(op)` calls its transport, and every status it says is handed to `onStatus`. */
-async function node(t) {
-  const id = sodium.crypto_sign_keypair(), n = { id, key: Buffer.from(id.publicKey).toString("hex"), statuses: [] };
-  const { shell } = await bootShell({ sodium, identity: id, services: { transport: {
-    bundle: transportBundleBytes(), channels: nodeChannels(), suppressLinkLog: true,
-    onStatus: (s) => { n.statuses.push(s); n.onStatus?.(s); },
-  } } });
-  t.after(() => shell.close());
-  n.net = (op) => shell.call("_net", op.build());
-  n.relay = async (url) => (await n.net(new OpArgs("relay").text(url)))[0];
-  return n;
-}
-
-/** A rooms.mjs client on node `n`, wired to its transport as an embedder wires it. */
-function roomsOn(n, onMember) {
-  const client = roomClient({ tell: async (bytes) => (await n.net(new OpArgs("tell").blob(bytes)))[0] === 1, onMember });
-  n.onStatus = (s) => client.status(s);
-  return client;
-}
-
-test("a room proof holds for its room, its prover and its verifier only, in that order", async () => {
-  const a = randomBytes(32).toString("hex"), b = randomBytes(32).toString("hex"), c = randomBytes(32).toString("hex");
-  const proof = await roomProof("room", a, b);
-  assert.equal(proof.length, 32);
-  assert.deepEqual(proof, await roomProof("room", a, b), "a proof is the same each time");
-  assert.equal(await checkRoomProof("room", a, b, proof), true);
-  assert.equal(await checkRoomProof("room", a, b, proof.subarray(1)), false, "a short proof");
-  assert.equal(await checkRoomProof("other", a, b, proof), false, "another room");
-  assert.equal(await checkRoomProof("room", b, a, proof), false, "handed back to its prover");
-  assert.equal(await checkRoomProof("room", a, c, proof), false, "passed on to a third key");
-  assert.equal(await checkRoomProof("room", a.toUpperCase(), b, proof), true, "keys in either case");
-  await assert.rejects(roomProof("room", a.slice(2), b), TypeError, "a key that is not 32 bytes");
-});
-
-/** `n` room clients with no relay or transport beneath them: `link` and `seat` say to one
- *  what a transport and a relay would, and what one `send`s reaches the other's `fromPeer`,
- *  unless it is `deaf`. `sent` keeps `[from, to, bytes]`, and each node's `mates` what its
- *  `onMate` heard, as "room key". */
-function roomNodes(n) {
-  const nodes = [], sent = [], deaf = new Set();
-  for (let i = 0; i < n; i++) {
-    const node = { me: randomBytes(32).toString("hex"), mates: new Set() };
-    node.c = roomClient({
-      me: node.me, tell: async () => true, onMember: () => {},
-      send: async (key, bytes) => {
-        sent.push([node.me, key, bytes]);
-        if (!deaf.has(key)) nodes.find((x) => x.me === key)?.c.fromPeer(node.me, bytes);
-      },
-      onMate: (room, key, present) => node.mates[present ? "add" : "delete"](`${room} ${key}`),
-    });
-    nodes.push(node);
-  }
-  return { nodes, sent, deaf };
-}
-const link = (node, ...keys) =>
-  node.c.status(Buffer.concat([Buffer.of(0, 1), ...keys.map((k) => Buffer.concat([Buffer.from(k, "hex"), Buffer.of(0)]))]));
-const seat = async (node, room, ...keys) =>
-  node.c.status(Buffer.concat([Buffer.of(1, 0x03), Buffer.from(await roomIdOf(room), "hex"), ...keys.map((k) => Buffer.from(k, "hex"))]));
-const unseat = async (node, room, key) =>
-  node.c.status(Buffer.concat([Buffer.of(1, 0x04), Buffer.from(await roomIdOf(room), "hex"), Buffer.from(key, "hex")]));
-
-test("the room client counts a key a room-mate once it proves the room's name, and one the relay seats never", async () => {
-  const { nodes: [a, b, p], sent } = roomNodes(3);
-  for (const n of [a, b]) { await n.c.join("secret-room"); await n.c.join("global"); }
-  await p.c.join("global");
-  link(a, b.me, p.me); link(b, a.me, p.me); link(p, a.me, b.me);
-  await seat(a, "global", b.me, p.me); await seat(b, "global", a.me, p.me); await seat(p, "global", a.me, b.me);
-  // The relay seats p in the room a and b share, and tells them so.
-  await seat(a, "secret-room", b.me, p.me); await seat(b, "secret-room", a.me, p.me);
-  await waitFor(() => a.mates.has(`secret-room ${b.me}`) && b.mates.has(`secret-room ${a.me}`) && a.mates.has(`global ${p.me}`));
-  assert.equal(a.mates.has(`secret-room ${p.me}`), false, "a key the relay seated is no room-mate");
-
-  // p hands a back the proof a sent it, then one of its own making: neither holds.
-  const id = Buffer.from(await roomIdOf("secret-room"), "hex");
-  const mine = sent.find(([from, to, bytes]) => from === a.me && to === p.me && Buffer.from(bytes).indexOf(id) === 1);
-  assert.ok(mine, "a proves the room to every key the relay lists in it");
-  const reflected = Buffer.from(mine[2].subarray(1 + 32, 1 + 64));
-  for (const proof of [reflected, randomBytes(32), Buffer.from(await roomProof("guess", p.me, a.me))]) {
-    assert.equal(a.c.fromPeer(p.me, Buffer.concat([Buffer.of(0), id, proof])), true);
-  }
-  await sleep(50);
-  assert.equal(a.mates.has(`secret-room ${p.me}`), false, "a proof of another name, or for another key, is none");
-  const answered = sent.some(([from, to, bytes]) => from === a.me && to === p.me && bytes[0] === 1 && Buffer.from(bytes).indexOf(id) >= 1);
-  assert.equal(answered, false, "and an ask with one draws no answer");
-  assert.equal(a.c.fromPeer(p.me, Buffer.from('{"peer":true}')), false, "bytes not the client's are left to the app");
-
-  await unseat(a, "secret-room", b.me);
-  assert.equal(a.mates.has(`secret-room ${b.me}`), false, "a room-mate the relay says left");
-  await a.c.leave("global");
-  assert.equal([...a.mates].some((m) => m.startsWith("global ")), false, "and every room-mate of a room left");
-});
-
-test("the room client asks for a room once a link, again on a new link or a join, and answers every ask", async () => {
-  const { nodes: [a, b], sent } = roomNodes(2);
-  for (const n of [a, b]) await n.c.join("room");
-  const ASK = 0, ANSWER = 1;
-  const from = (x, y, type) => sent.filter(([f, t, bytes]) => f === x.me && t === y.me && bytes[0] === type).length;
-  link(a, b.me); link(b, a.me);
-  // Only a hears from the relay that b is in the room; b answers its ask all the same.
-  await seat(a, "room", b.me);
-  await waitFor(() => a.mates.has(`room ${b.me}`));
-  assert.deepEqual([from(a, b, ASK), from(b, a, ANSWER), from(b, a, ASK)], [1, 1, 0]);
-  // b hears it too, and asks, since a may have lost what b sent; a answers, and that is all.
-  await seat(b, "room", a.me);
-  assert.equal(b.mates.has(`room ${a.me}`), true, "a proved already");
-  await waitFor(() => from(a, b, ANSWER) === 1);
-  link(a, b.me);
-  await sleep(50);
-  assert.equal(from(b, a, ANSWER), 1, "an answer is not answered");
-  assert.equal(from(a, b, ASK), 1, "a status with the same link asks nothing");
-  // b leaves and comes back while the link stays up: it is asked again, and is a
-  // room-mate again without proving anew.
-  await unseat(a, "room", b.me);
-  await seat(a, "room", b.me);
-  assert.equal(a.mates.has(`room ${b.me}`), true);
-  await waitFor(() => from(a, b, ASK) === 2);
-  // The link goes, and the next is asked afresh.
-  link(a); link(a, b.me);
-  await waitFor(() => from(a, b, ASK) === 3);
-});
-
-test("the room client answers every ask, so a peer that lost its proofs unseen gets them back", async () => {
-  const { nodes: [a, b] } = roomNodes(2);
-  for (const n of [a, b]) await n.c.join("room");
-  link(a, b.me); link(b, a.me);
-  await seat(a, "room", b.me); await seat(b, "room", a.me);
-  await waitFor(() => a.mates.has(`room ${b.me}`) && b.mates.has(`room ${a.me}`));
-  // a redials its relay, which drops its seat, while b leaves the room and joins it again:
-  // a never hears b go, so it has nothing to send b again, and b has lost a's proof.
-  a.c.status(Buffer.concat([Buffer.of(0, 2), Buffer.from(b.me, "hex"), Buffer.of(0)]));
-  await unseat(b, "room", a.me);
-  await b.c.leave("room");
-  await b.c.join("room");
-  link(a, b.me);
-  await seat(b, "room", a.me);
-  await waitFor(() => b.mates.has(`room ${a.me}`));
-  assert.equal(a.mates.has(`room ${b.me}`), true);
-});
-
-test("the room client sends more than a link's sixteen proof rooms in batches", async () => {
-  const PROOF_LEN = 64;
-  const { nodes: [a, b], sent } = roomNodes(2);
-  const rooms = Array.from({ length: 17 }, (_, i) => `r${i}`);
-  for (const name of rooms) { await a.c.join(name); await b.c.join(name); }
-  for (const name of rooms) await seat(a, name, b.me);
-  link(a, b.me); link(b, a.me);
-  await waitFor(() => a.mates.size === 17);
-  const batches = sent.filter(([from, to, bytes]) => from === a.me && to === b.me && bytes[0] === 0)
-    .map(([, , bytes]) => (bytes.length - 1) / PROOF_LEN);
-  assert.deepEqual(batches.sort((x, y) => y - x), [16, 1], "one message of sixteen proofs and one of the rest");
-});
-
-test("the room client sends a peer that does not take proofs one a link, and without send, none", async () => {
-  const { nodes: [a, old], sent, deaf } = roomNodes(2);
-  deaf.add(old.me);
-  await a.c.join("room");
-  link(a, old.me);
-  await seat(a, "room", old.me);
-  link(a, old.me);
-  await sleep(50);
-  assert.equal(sent.length, 1);
-  assert.equal(a.mates.size, 0);
-  const plain = roomClient({ tell: async () => true, onMember: () => {} });
-  await plain.join("room");
-  plain.status(Buffer.concat([Buffer.of(0, 1), Buffer.from(old.me, "hex"), Buffer.of(0)]));
-  plain.status(Buffer.concat([Buffer.of(1, 0x03), Buffer.from(await roomIdOf("room"), "hex"), Buffer.from(old.me, "hex")]));
-});
-
-test("real sockets: nodes register, meet in a room and link through a running relay", { timeout: 30000 }, async (t) => {
-  const { output, url } = await startRelay(t, ["--stun", "0"], {}, /STUN on udp port/);
-  const stunPort = Number(/STUN on udp port (\d+)/.exec(output)[1]);
-  const a = await node(t), b = await node(t);
-  const heard = [];
-  const rooms = (n) => roomsOn(n, (room, key, present) => heard.push([n.key, room, key, present]));
-  const ra = rooms(a), rb = rooms(b);
-  assert.equal(await a.relay(url), 1, "a registers");
-  assert.equal(await b.relay(url), 1, "b registers");
-  assert.equal(await ra.join("lobby"), true);
-  assert.equal(await rb.join("lobby"), true);
-  const saw = (who, key, present) => heard.some(([w, room, k, p]) => w === who && room === "lobby" && k === key && p === present);
-  await waitFor(() => saw(a.key, b.key, true) && saw(b.key, a.key, true));
-  // a calls b through the relay, the channel handshake running end to end in the splice,
-  // under the contact secret b's address carries, by default its key's own.
-  const bSecret = await b.net(new OpArgs("contact"));
-  assert.equal(bSecret.length, 32, "a node has a contact secret by default");
-  await a.net(new OpArgs("addr").blob(b.id.publicKey).blob(bSecret).text("relay+" + url));
-  assert.deepEqual([...(await a.net(new OpArgs("dial").blob(b.id.publicKey).u32(10_000)))], [1], "linked");
-  await rb.leave("lobby");
-  await waitFor(() => saw(a.key, b.key, false));
-
-  const udp = createSocket("udp4");
-  t.after(() => udp.close());
-  udp.bind(0, "127.0.0.1");
-  await once(udp, "listening");
-  udp.send(binding(), stunPort, "127.0.0.1");
-  const [res] = await once(udp, "message");
-  assert.deepEqual(mapped(res), ["127.0.0.1", udp.address().port], "the relay answers STUN");
-});
-
-test("real sockets: a relay started with a secret registers only a node that holds it", { timeout: 30000 }, async (t) => {
-  const { output, url } = await startRelay(t, [], { RELAY_SECRETS: SECRET });
-  assert.match(output, /registration: needs a contact secret/);
-  assert.ok(url.includes(`.${SECRET}@`), "the URL it prints carries the secret");
-  const a = await node(t), b = await node(t);
-  assert.equal(await a.relay(url), 1, "the secret in the URL registers");
-  assert.equal(await b.relay(url.replace(`.${SECRET}`, "")), 2, "without it the relay is silent, and the node redials");
-});
-
-test("real sockets: --key keeps the relay's identity, and so its URL, across starts", { timeout: 30000 }, async (t) => {
-  const key = fileURLToPath(new URL(`../.test-relay-${process.pid}.key`, import.meta.url));
-  t.after(async () => (await import("node:fs")).rmSync(key, { force: true }));
-  const first = await startRelay(t, ["--key", key]);
-  const second = await startRelay(t, ["--key", key]);
-  const userinfo = (url) => url.slice(0, url.indexOf("@"));
-  assert.equal(userinfo(first.url), userinfo(second.url), "the key, and the secret derived from it");
-  const fresh = await startRelay(t);
-  assert.notEqual(fresh.url.slice(5, 69), first.url.slice(5, 69));
-  assert.match(fresh.output, /new this run/);
-});
-
-/** A WebSocket upgrade request to `path` on `host`:`port`. */
-const upgradeRequest = (host, port, path) => request({ host, port, path, headers: {
-  Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": WS_KEY,
-} });

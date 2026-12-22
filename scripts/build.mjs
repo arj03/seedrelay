@@ -1,7 +1,7 @@
 // Sign the relay bundle into bundle/relay.skb, which the bin and a native node run as it
 // is, so running the relay needs no signing and no build:
 //
-//   seedkernel --transport bundle/relay.skb --listen ws=0.0.0.0:8080 --transport-config relay.json
+//   seedkernel --transport bundle/relay.skb --listen 127.0.0.1:8080 --transport-config relay.json
 //
 // The bundle is the guest, seedkernel's channel (util.js, ake.js and framing.js, with the
 // op-frame seedkernel's host speaks put in at its marker) and then guest/relay.js, with

@@ -15,6 +15,9 @@ const ID_LEN = 32, PK_LEN = 32;
 /** What `send` carries: `[0]` for an ask or `[1]` for an answer, then
  *  `[room id 32][proof 32]` per room, at most a link's 16. */
 const T_ASK = 0x00, T_ANSWER = 0x01, PROOF_LEN = ID_LEN + 32, MAX_ROOMS = 16;
+/** A refused join is asked again this often, and this many times, for a room this node had
+ *  a seat in. */
+const REJOIN_WAIT_MS = 5000, REJOIN_TRIES = 12;
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const fromHex = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
 const message = (type, id) => {
@@ -73,9 +76,11 @@ export async function checkRoomProof(name, prover, verifier, proof) {
  *  every room again each time the node registers on its relay again, since a relay forgets
  *  the seats of a link that went. `onMember(room, keyHex, present)` hears each key as the
  *  relay says it comes and goes: a key to dial, not yet a room-mate. And `onRefused(room)`
- *  hears a room the relay had no seat for, which is then left. Who is in a room stays as
- *  last heard while the relay is away: the keys have not gone anywhere, and one that has is
- *  heard leaving once the room is joined again.
+ *  hears a room the relay had no seat for, which is then left. A room this node had a seat in
+ *  is first asked for again for a minute, since nodes that all redial a restarted relay from
+ *  one address go past its join rate. Who is in a room stays as last heard while the relay is
+ *  away: the keys have not gone anywhere, and one that has is heard leaving once the room is
+ *  joined again.
  *
  *  Given `me`, this node's key in hex, and `send(keyHex, bytes)`, which carries bytes to a
  *  linked peer on a protocol of the app's own, it has linked keys prove rooms to each other
@@ -93,14 +98,18 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
   const mates = new Map();   // room id to the keys both heard and proven
   const linked = new Set();  // the keys the transport says are linked
   const sent = new Map();    // linked key to the room ids asked of it on this link
+  const retries = new Map(); // room id to how often a refused join is asked again, once seated
   const ask = (id) => {
     if (!heard.has(id)) for (const m of [heard, proven, mates]) m.set(id, new Set());
     return tell(message(T_JOIN, id));
   };
+  /** Ask for a room no caller waits on; one the relay is not told of is asked at the next
+   *  `registered`. */
+  const askAgain = async (id) => { try { await ask(id); } catch { /* the node is closing, say */ } };
   let registered = false;
   const forget = (id) => {
     const keys = heard.get(id), were = mates.get(id);
-    for (const m of [heard, proven, mates]) m.delete(id);
+    for (const m of [heard, proven, mates, retries]) m.delete(id);
     for (const key of were ?? []) onMate(wanted.get(id), key, false);
     for (const key of keys ?? []) onMember(wanted.get(id), key, false);
   };
@@ -124,7 +133,7 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
         return [id, [...fromHex(id), ...(await roomProof(name, me, key))]];
       })).then((proofs) => {
         const kept = proofs.filter((proof) => proof && wanted.has(proof[0]));
-        if (kept.length > 0) send(key, Uint8Array.from([type, ...kept.flatMap(([, bytes]) => bytes)]));
+        if (kept.length > 0) return send(key, Uint8Array.from([type, ...kept.flatMap(([, bytes]) => bytes)]));
       }).catch(() => {});
     }
   };
@@ -160,7 +169,7 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
      *  peer, or `[1]` and what the relay told the node. */
     status(s) {
       if (s[0] === 0) {
-        if (s[1] === 1 && !registered) for (const id of wanted.keys()) void ask(id);
+        if (s[1] === 1 && !registered) for (const id of wanted.keys()) void askAgain(id);
         registered = s[1] === 1;
         linked.clear();
         for (let off = 2; off + PK_LEN + 1 <= s.length; off += PK_LEN + 1) linked.add(hex(s.subarray(off, off + PK_LEN)));
@@ -179,6 +188,7 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
         for (let off = ID_LEN; off < body.length; off += PK_LEN) named.push(hex(body.subarray(off, off + PK_LEN)));
         const gone = (key) => { settle(id, key); onMember(wanted.get(id), key, false); };
         if (type === T_MEMBERS) {
+          retries.set(id, REJOIN_TRIES);
           // The room as it stands: a key heard before a redial that is not in it has left.
           const there = new Set(named);
           for (const key of [...keys]) if (!there.has(key) && keys.delete(key)) gone(key);
@@ -194,8 +204,13 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
           prove(key);
         }
       } else if (type === T_REFUSED && body.length === ID_LEN) {
-        const id = hex(body), name = wanted.get(id);
+        const id = hex(body), name = wanted.get(id), left = retries.get(id) ?? 0;
         if (!heard.has(id)) return;
+        if (left > 0) {
+          retries.set(id, left - 1);
+          setTimeout(() => { if (wanted.has(id)) void askAgain(id); }, REJOIN_WAIT_MS);
+          return;
+        }
         forget(id);
         wanted.delete(id);
         onRefused(name);

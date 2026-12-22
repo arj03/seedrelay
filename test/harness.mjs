@@ -33,7 +33,8 @@ function wsModule(req) {
 /** One socket as the relay sees it, and what the test does to it. `backlog` is what its
  *  reader has not yet taken: a reader keeping up takes each write at once, and one behind
  *  holds it too. `full` is a reader that has stopped well behind. A `halfOpen` client
- *  keeps its side open once the relay ends the socket, which lingers until `finish`. */
+ *  keeps its side open once the relay ends the socket, which lingers until `finish`. What a
+ *  client sends while the relay has the link paused is held until it is read again. */
 class Link {
   writes = [];
   closed = false;
@@ -42,10 +43,15 @@ class Link {
   paused = false;
   halfOpen = false;
   backlog = 0;
+  held = [];
   constructor(relay, linkId) { this.relay = relay; this.linkId = linkId; }
   set full(on) { this.backlog = on ? 128 * 1024 : 0; }
   /** Bytes from the client. */
-  data(bytes) { return this.relay.event(new OpArgs("linkBytes").u32(this.linkId).blob(bytes)); }
+  data(bytes) { this.held.push(bytes); return this.deliver(); }
+  /** What the client sent goes to the relay, a read at a time, for as long as it reads. */
+  async deliver() {
+    while (!this.paused && this.held.length > 0) await this.relay.event(new OpArgs("linkBytes").u32(this.linkId).blob(this.held.shift()));
+  }
   /** The reader catches up. */
   drain() { this.backlog = 0; }
   /** A socket the relay ended goes: the client closed its side, or the linger ran out. */
@@ -80,7 +86,7 @@ export async function relayRealm(args = []) {
       if (link.backlog > 0) link.backlog += bytes.length;
       return answer(u32(link.backlog));
     },
-    "link/pause": (a) => { const link = links.get(a.readUInt32BE(0)); if (link) link.paused = a[4] === 1; return answer([]); },
+    "link/pause": (a) => { const link = links.get(a.readUInt32BE(0)); if (link) { link.paused = a[4] === 1; void link.deliver(); } return answer([]); },
     "link/close": (a) => {
       const link = links.get(a.readUInt32BE(0));
       if (link && !link.closed) {
@@ -113,7 +119,8 @@ export async function relayRealm(args = []) {
     },
     mlkem: (a) => mlkem(a),
     "crypto/random": (a) => answer(randomBytes(a.readUInt32BE(0))),
-    ws: (a) => answer(wsModule(a)),
+    // On a later turn, as a module answers, so other events may come in between.
+    ws: async (a) => { await settle(); return answer(wsModule(a)); },
   };
   // As seedkernel's host writes them in front of a guest: HOST, APP and LOCAL.
   const asBuffer = (b) => (ArrayBuffer.isView(b) ? Buffer.from(b.buffer, b.byteOffset, b.byteLength) : Buffer.from(b));

@@ -20,7 +20,7 @@
   "scripts": {
     "start": "node server.mjs",
     "build": "node scripts/build.mjs",
-    "test": "node --test test/relay.test.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
     "release": "node scripts/release.mjs"
   },
   "dependencies": {

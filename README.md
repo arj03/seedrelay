@@ -14,10 +14,11 @@ design are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Quick start
 
-Download the seedkernel binary for your platform from the [seedkernel
-release](https://github.com/arj03/seedkernel/releases/latest) (0.2 or later, renamed
-`seedkernel` below), and `relay.skb` from the [seedrelay
-release](https://github.com/arj03/seedrelay/releases/latest). Releases of `relay.skb` are
+Download `relay.skb` from the [seedrelay
+release](https://github.com/arj03/seedrelay/releases/latest), and the seedkernel binary for
+your platform from the [seedkernel
+release](https://github.com/arj03/seedkernel/releases/latest) (renamed `seedkernel` below).
+Each seedrelay release names the oldest seedkernel it runs on. Releases of `relay.skb` are
 signed by bundle author `3946ed318bf777e840ae3cf17ce2e3124b83683f582437244af253eeb5837fcb`.
 
 ```sh
