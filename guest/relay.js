@@ -32,13 +32,9 @@
 
 // ─── bytes ───────────────────────────────────────────────────────────────
 
-// EMPTY, concatBytes, toHex and fromHex are the channel's (util.js).
+// EMPTY, concatBytes, toHex, fromHex, argU32, readU32BE, readU16BE and Reader are the
+// channel's (util.js).
 const of = (...bytes) => Uint8Array.from(bytes);
-function u32(v) {
-  return of(v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255);
-}
-const readU16 = (b, at) => (b[at] << 8) | b[at + 1];
-const readU32 = (b, at) => ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
 /** Bytes as text one character each, as HTTP heads are read. */
 function latin1(b) {
   let s = "";
@@ -47,31 +43,31 @@ function latin1(b) {
 }
 // ─── the host ────────────────────────────────────────────────────────────
 
-const N_SEND = "link/send", N_PAUSE = "link/pause", N_CLOSE = "link/close", N_STATUS = "link/status";
-const N_UDP_BIND = "link/udpBind", N_UDP_SEND = "link/udpSend";
-// N_TIMER_ARM, N_RANDOM, and N_WS for this bundle's RFC 6455 module (seedkernel's
-// ws.wasm, masking and the accept value), are the channel's (ake.js, framing.js).
+const N_PAUSE = "link/pause", N_UDP_BIND = "link/udpBind", N_UDP_SEND = "link/udpSend";
+// N_LINK_SEND, N_LINK_CLOSE, N_LINK_STATUS, N_TIMER_ARM, and N_WS for this bundle's RFC
+// 6455 module (seedkernel's ws.wasm, masking and the accept value), are the channel's
+// (ake.js, framing.js).
 
 /** A host call nothing waits on; a refusal (a spent call budget, say) throws at the call
  *  site, so it is caught here as well as a rejected round trip. */
-function callRetried(name, bytes) {
+function tellHost(name, bytes) {
   try { void host.call(name, bytes).catch(() => {}); } catch { /* the socket goes with its entry */ }
 }
-/** What a link still holds for the wire, after writing `bytes` to it (none only asks). */
-function linkSend(id, bytes) {
+/** What a link still holds for the wire, after writing `parts` to it (none only asks). */
+function linkSend(id, parts) {
   try {
-    return host.call(N_SEND, concatBytes([u32(id), bytes])).then((r) => readU32(r, 0), () => 0);
+    return host.call(N_LINK_SEND, [argU32(id), ...parts]).then((r) => readU32BE(r, 0), () => 0);
   } catch {
     return Promise.resolve(0);
   }
 }
-function linkPause(id, paused) { callRetried(N_PAUSE, concatBytes([u32(id), of(paused ? 1 : 0)])); }
+function linkPause(id, paused) { tellHost(N_PAUSE, [argU32(id), of(paused ? 1 : 0)]); }
 function linkClose(id, graceful, refused = () => {}) {
-  try { void host.call(N_CLOSE, concatBytes([u32(id), of(graceful ? 1 : 0)])).catch(refused); } catch { refused(); }
+  try { void host.call(N_LINK_CLOSE, [argU32(id), of(graceful ? 1 : 0)]).catch(refused); } catch { refused(); }
 }
 /** One line for the operator: the host prints a status that starts with a printable byte
  *  as it is. Never a key, a room or anything a client sent. */
-function log(line) { callRetried(N_STATUS, utf8Encode(line)); }
+function log(line) { tellHost(N_LINK_STATUS, utf8Encode(line)); }
 let refusalLog = null, refusalsUnlogged = 0;
 /** A line about a refusal or a drop, which a client can cause as often as it likes. */
 function logRefusal(line) {
@@ -79,17 +75,6 @@ function logRefusal(line) {
   if (!refusalLog.spend(1)) { refusalsUnlogged++; return; }
   log(refusalsUnlogged > 0 ? `${line} (and ${refusalsUnlogged} more not logged)` : line);
   refusalsUnlogged = 0;
-}
-
-/** Host entropy, drawn a block at a time. */
-let pool = EMPTY, poolAt = 0;
-async function random(n) {
-  if (poolAt + n > pool.length) {
-    pool = await host.call(N_RANDOM, u32(4096));
-    poolAt = 0;
-  }
-  poolAt += n;
-  return pool.slice(poolAt - n, poolAt);
 }
 
 // ─── time ────────────────────────────────────────────────────────────────
@@ -138,7 +123,7 @@ function popTimer() {
 function arm(at) {
   armedAt = at;
   const ms = Math.min(0x7fffffff, Math.max(0, Math.ceil(at - now())));
-  try { void host.call(N_TIMER_ARM, u32(ms)).catch(() => { armedAt = Infinity; }); } catch { armedAt = Infinity; }
+  try { void host.call(N_TIMER_ARM, argU32(ms)).catch(() => { armedAt = Infinity; }); } catch { armedAt = Infinity; }
 }
 
 function onWake() {
@@ -271,7 +256,7 @@ function ipText(b) {
   const g = [];
   let run = -1, runLen = 1;
   for (let i = 0, zeros = 0; i < 8; i++) {
-    const v = readU16(b, 2 * i);
+    const v = readU16BE(b, 2 * i);
     g.push(v.toString(16));
     zeros = v === 0 ? zeros + 1 : 0;
     if (zeros > runLen) { run = i - zeros + 1; runLen = zeros; }
@@ -292,7 +277,7 @@ function addressKey(ip, prefix) {
   const b = ipBytes(ip), groups = [];
   for (let i = 0; i < 8; i++) {
     const bits = Math.min(16, Math.max(0, prefix - 16 * i));
-    groups.push((readU16(b, 2 * i) & (0xffff << (16 - bits)) & 0xffff).toString(16));
+    groups.push((readU16BE(b, 2 * i) & (0xffff << (16 - bits)) & 0xffff).toString(16));
   }
   return groups.join(":") + "/" + prefix;
 }
@@ -368,8 +353,9 @@ const SPLICE_SHARE = 7 / 8;
 const CLOSE_RESTART = 1012;
 // An upgrade request's head past this is refused, as Node's HTTP server refuses one.
 const MAX_HEAD_BYTES = 16 * 1024;
-// A masked payload shorter than this is unmasked here; a longer one by the ws module.
-const UNMASK_HERE_BELOW = 128;
+// A masked payload shorter than this is unmasked here; a longer one by the ws module, whose
+// call costs about what unmasking 350 bytes here does on the native host, and 1500 on Node.
+const UNMASK_HERE_BELOW = 384;
 // What a splice frame costs on top of its bytes under spliceRate, so a stream of tiny
 // frames, each parsed on its own, is metered for that work and not only for its size.
 const SPLICE_FRAME_COST = 512;
@@ -399,8 +385,8 @@ const STUN_COOKIE = 0x2112a442, STUN_RATE = 20, STUN_NEW_RATE = 256;
  *  `port`, carrying its XOR-MAPPED-ADDRESS; null for anything else. */
 function stunResponse(msg, ip, port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  if (msg.length < 20 || msg.length % 4 !== 0 || readU16(msg, 0) !== 0x0001 ||
-      readU16(msg, 2) !== msg.length - 20 || readU32(msg, 4) !== STUN_COOKIE) return null;
+  if (msg.length < 20 || msg.length % 4 !== 0 || readU16BE(msg, 0) !== 0x0001 ||
+      readU16BE(msg, 2) !== msg.length - 20 || readU32BE(msg, 4) !== STUN_COOKIE) return null;
   const v6 = ip.length === 16;
   const out = new Uint8Array(28 + ip.length);
   out.set(of(0x01, 0x01, 0, 8 + ip.length), 0);
@@ -442,8 +428,8 @@ const TICKET_LEN = 16, ROOM_LEN = 32;
 //
 // What ake.js reads that a node's transport declares in core.js: a relay link runs on the
 // public network's root, with this relay's identity and no peer lint, and its accepts take
-// the relay's contact secrets (`acceptSecrets`). Its deadlines
-// are the relay's handshake deadline, and an authenticated link never idles out: the
+// the relay's contact secrets (`acceptSecrets`). It has no deadline of its own:
+// `ControlConn` times the handshake, and an authenticated link never idles out. The
 // heartbeat reaps a dead one, so the link's keepalive asks once, as it authenticates, and
 // then only answers a node's asks.
 const ZERO32 = new Uint8Array(32);
@@ -455,28 +441,16 @@ const ownPk = fromHex(HOST.identity);
 // so the queue is the socket's backlog cap.
 const maxFrameBytes = Math.max(MAX_CONTROL_PAYLOAD, 2 + ROOM_LEN + PK_LEN * limits.maxPerRoom + TAG_LEN);
 const maxOutboundQueueBytes = MAX_SOCKET_BACKLOG, maxOutboundQueueSlices = 4096, maxPreAuthQueueSlices = 64;
-const handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, unverifiedTimeoutMs = HANDSHAKE_TIMEOUT_MS, linkIdleTimeoutMs = 0;
+const handshakeTimeoutMs = 0, unverifiedTimeoutMs = 0, linkIdleTimeoutMs = 0;
 const linkKeepaliveMs = 0;
 /** Records per direction between ratchets: a node's relay links use the same, fixed. */
 const rekeyAfterFrames = 1 << 24;
-/** A link deadline `ms` from now, with a wake to see it. The deadline is the timer's own
- *  fire time, so a wake at it is never a sliver early for a missed deadline. */
-function dueIn(ms) {
-  const timer = later(ms, () => {
-    const t = now();
-    for (const entry of conns.values()) {
-      if (!entry.closed && entry.conn instanceof ControlConn) entry.conn.link.onWake(t);
-    }
-  });
-  return timer.at;
-}
-
 /** A server→client frame header for a payload of `len` bytes, with the client frame's own
  *  FIN and opcode byte. */
 function frameHead(b0, len) {
   if (len < 126) return of(b0, len);
   if (len < 65536) return of(b0, 126, len >> 8, len & 255);
-  return concatBytes([of(b0, 127), u32(Math.floor(len / 0x100000000)), u32(len >>> 0)]);
+  return concatBytes([of(b0, 127), argU32(Math.floor(len / 0x100000000)), argU32(len >>> 0)]);
 }
 
 // Encode a server→client frame (unmasked per RFC 6455).
@@ -484,10 +458,13 @@ const encodeFrame = (opcode, payload) => concatBytes([frameHead(0x80 | opcode, p
 const closeFrame = (code) => encodeFrame(0x8, of(code >> 8, code & 255));
 const PING = encodeFrame(0x9, EMPTY);
 
-/** XOR `piece` in place under masking key bytes `key`, starting at key offset 0. */
+/** `piece` unmasked under masking key bytes `key`, already turned to its offset, four
+ *  bytes at a time. */
 function xorHere(piece, key) {
-  for (let i = 0; i < piece.length; i++) piece[i] ^= key[i & 3];
-  return piece;
+  const out = piece.slice(), words = new Int32Array(out.buffer, 0, out.length >> 2), k = new Int32Array(key.buffer)[0];
+  for (let i = 0; i < words.length; i++) words[i] ^= k;
+  for (let i = out.length & ~3; i < out.length; i++) out[i] ^= key[i & 3];
+  return out;
 }
 
 /** Unmask a payload piece under `key`, already turned to its offset: here when it is
@@ -495,11 +472,7 @@ function xorHere(piece, key) {
  *  whose length field the module does not read. */
 async function unmask(piece, key) {
   if (piece.length < UNMASK_HERE_BELOW) return xorHere(piece, key);
-  const req = new Uint8Array(7 + piece.length);
-  req.set(of(WS_OP_MASK, 0x82, 0x80), 0);
-  req.set(key, 3);
-  req.set(piece, 7);
-  return (await host.call(N_WS, req)).subarray(6);
+  return (await host.call(N_WS, [of(WS_OP_MASK, 0x82, 0x80), key, piece])).subarray(6);
 }
 
 // ─── client frames ───────────────────────────────────────────────────────
@@ -576,11 +549,11 @@ class FrameReader {
     const b0 = this.head[0], opcode = b0 & 0x0f, control = opcode >= 8;
     let len = this.head[1] & 0x7f;
     if (len === 126) {
-      len = readU16(this.head, 2);
+      len = readU16BE(this.head, 2);
       if (len < 126) return false;
     } else if (len === 127) {
-      const hi = readU32(this.head, 2);
-      len = hi * 0x100000000 + readU32(this.head, 6);
+      const hi = readU32BE(this.head, 2);
+      len = hi * 0x100000000 + readU32BE(this.head, 6);
       if (len < 65536 || hi >= 0x200000) return false;
     }
     if (len > this.rules.maxLen) return false;
@@ -619,9 +592,9 @@ const charges = new Map();
 
 /** Write to a socket; one whose reader leaves more than the backlog cap unread is
  *  dropped. A splice pauses its sender long before (`SpliceEnd.forward`). */
-function write(entry, bytes) {
+function write(entry, ...parts) {
   if (entry.closed) return;
-  void linkSend(entry.id, bytes).then((backlog) => {
+  void linkSend(entry.id, parts).then((backlog) => {
     if (backlog <= MAX_SOCKET_BACKLOG || entry.closed) return;
     logRefusal("! dropped: backlog");
     destroy(entry);
@@ -682,52 +655,53 @@ const MAX_ROOMS_PER_CONN = 16;
 const JOIN_BURST = 2 * MAX_ROOMS_PER_CONN;
 const rooms = new Map();
 
+/** Seat `conn` in `map`, its key's links there the latest last: whether it is the key's first. */
+function seat(map, conn) {
+  const links = map.get(conn.key);
+  if (links) links.push(conn); else map.set(conn.key, [conn]);
+  return !links;
+}
+/** Take it out: whether it was the key's last. */
+function unseat(map, conn) {
+  const links = map.get(conn.key);
+  links.splice(links.indexOf(conn), 1);
+  if (links.length > 0) return false;
+  map.delete(conn.key);
+  return true;
+}
+
 class Room {
   constructor(id) {
     this.id = id;              // hex
     this.idBytes = fromHex(id);
-    this.conns = new Set();    // the relay links seated here
+    this.seats = new Map();    // key hex to its links seated here
   }
 
-  /** How many keys are seated here, or only those seated from `addr`. */
-  members(addr = null) {
-    const keys = new Set();
-    for (const c of this.conns) {
-      if (addr === null || c.addr === addr) keys.add(c.key);
-    }
-    return keys.size;
-  }
-
-  holds(key) {
-    for (const c of this.conns) {
-      if (c.key === key) return true;
-    }
-    return false;
+  /** How many keys are seated from `addr`. */
+  seatedFrom(addr) {
+    let n = 0;
+    for (const links of this.seats.values()) if (links.some((c) => c.addr === addr)) n++;
+    return n;
   }
 
   /** A socket takes its seat: it gets the room's other keys, and they get its key unless
    *  another socket already holds it here. */
   join(conn) {
-    const known = new Map();
-    let already = false;
-    for (const c of this.conns) {
-      if (c.key === conn.key) already = true; else known.set(c.key, c.pk);
-    }
-    this.conns.add(conn);
-    conn.tellRooms(T_MEMBERS, this.idBytes, ...known.values());
-    if (!already) this.tell(T_JOINED, conn);
+    const others = [...this.seats.values()].filter(([c]) => c.key !== conn.key).map(([c]) => c.pk);
+    const first = seat(this.seats, conn);
+    conn.tellRooms(T_MEMBERS, this.idBytes, ...others);
+    if (first) this.tell(T_JOINED, conn);
   }
 
   /** A socket leaves; when it held the last seat for its key, the rest hear so. */
   leave(conn) {
-    const seated = this.conns.delete(conn);
-    if (this.conns.size === 0) rooms.delete(this.id);
-    else if (seated && !this.holds(conn.key)) this.tell(T_LEFT, conn);
+    if (unseat(this.seats, conn)) this.tell(T_LEFT, conn);
+    if (this.seats.size === 0) rooms.delete(this.id);
   }
 
   tell(type, conn) {
-    for (const c of this.conns) {
-      if (c.key !== conn.key) c.tellRooms(type, this.idBytes, conn.pk);
+    for (const [key, links] of this.seats) {
+      if (key !== conn.key) for (const c of links) c.tellRooms(type, this.idBytes, conn.pk);
     }
   }
 }
@@ -748,6 +722,7 @@ class ControlConn {
     this.bytes = new Bucket(256 * 1024);
     this.frames = new Bucket(128);
     this.reader = new FrameReader(this, CONTROL_FRAMES);
+    entry.timer = later(HANDSHAKE_TIMEOUT_MS, () => destroy(entry)); // until registered
     this.messages = [];        // whole messages read from one chunk, handled in order
     this.frame = null;         // a data frame's payload as it arrives
     this.frameAt = 0;
@@ -758,7 +733,7 @@ class ControlConn {
       linkId: entry.id, stream: false, dest: "", listener: "", weDialed: false, limiter: null, dialedPeerId: null,
       acceptSecrets, idleMs: 0,
       channel: {
-        send: (bytes) => { this.send(encodeFrame(0x2, bytes)); return Promise.resolve(); },
+        send: (bytes) => { write(entry, frameHead(0x82, bytes.length), bytes); return Promise.resolve(); },
         close: (graceful) => shut(entry, graceful),
       },
       onAuth: () => this.register(),
@@ -787,7 +762,8 @@ class ControlConn {
     if (!this.bytes.spend(chunk.length)) { this.drop("byte rate"); return; }
     const ok = this.reader.push(chunk);
     for (const m of this.messages.splice(0)) {
-      if (this.entry.closed || !(await this.onMessage(m))) return;
+      if (this.entry.closed) return;
+      await this.link.onWire(m);
     }
     if (!ok && !this.closing) destroy(this.entry);
   }
@@ -817,13 +793,6 @@ class ControlConn {
     return true;
   }
 
-  /** One WebSocket message, to the channel. False once the socket is torn down, which
-   *  stops the read. */
-  async onMessage(payload) {
-    await this.link.onWire(payload);
-    return !this.entry.closed;
-  }
-
   /** A record from a registered node. */
   onRecord(m) {
     const type = m[0], body = m.subarray(1);
@@ -846,9 +815,10 @@ class ControlConn {
 
   /** The node proved its key at msg3: that is its registration. */
   register() {
+    cancel(this.entry.timer);
     this.pk = this.link.peerPubkey;
     this.key = this.link.peerId;
-    route(this);
+    seat(routes, this);
     this.record(R_REGISTERED);
   }
 
@@ -857,13 +827,13 @@ class ControlConn {
     if (this.rooms.has(id)) return;
     let room = rooms.get(id) ?? null;
     // A key seated here already, by a link not yet known to be dead, say, takes no new place.
-    const newcomer = !room?.holds(this.key);
+    const newcomer = !room?.seats.has(this.key);
     // The rate is spent first, so a join refused for want of a seat is paid for too.
     const refusal = joins && !joins.get(this.addr).spend(1) ? "join rate"
       : this.rooms.size >= MAX_ROOMS_PER_CONN ? "rooms per socket"
       : !room && rooms.size >= limits.maxRooms ? `room table full (${rooms.size} rooms)`
-      : room && newcomer && room.members() >= limits.maxPerRoom ? "room full"
-      : room && newcomer && room.members(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap" : null;
+      : room && newcomer && room.seats.size >= limits.maxPerRoom ? "room full"
+      : room && newcomer && room.seatedFrom(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap" : null;
     if (refusal) {
       logRefusal(`! refused join: ${refusal}`);
       this.tellRooms(T_REFUSED, idBytes);
@@ -872,7 +842,7 @@ class ControlConn {
     if (!room) rooms.set(id, room = new Room(id));
     this.rooms.set(id, room);
     room.join(this);
-    log(`+ member (${room.members()} in room, ${rooms.size} rooms)`);
+    log(`+ member (${room.seats.size} in room, ${rooms.size} rooms)`);
   }
 
   leave(id) {
@@ -880,11 +850,11 @@ class ControlConn {
     if (!room) return;
     this.rooms.delete(id);
     room.leave(this);
-    log(`- member (${room.members()} in room, ${rooms.size} rooms)`);
+    log(`- member (${room.seats.size} in room, ${rooms.size} rooms)`);
   }
 
   async call(to, ticket) {
-    const callee = routeFor(toHex(to)), hex = toHex(ticket);
+    const callee = routes.get(toHex(to))?.at(-1), hex = toHex(ticket);
     // No such key here, the caller's own, too many calls from this address, or a ticket
     // already in use: the caller learns now instead of waiting its splice socket out.
     const splice = callee && callee.key !== this.key ? await openSplice(this, callee.key, ticket) : null;
@@ -910,28 +880,10 @@ class ControlConn {
   }
 
   onClose() {
-    if (this.key) unroute(this);
+    if (this.key) unseat(routes, this);
     for (const id of [...this.rooms.keys()]) this.leave(id);
     this.link.onChannelClosed();
   }
-}
-
-function route(conn) {
-  const list = routes.get(conn.key);
-  if (list) list.push(conn); else routes.set(conn.key, [conn]);
-}
-
-/** The socket calls for `key` go to: the latest registration still open. */
-function routeFor(key) {
-  return routes.get(key)?.at(-1) ?? null;
-}
-
-function unroute(conn) {
-  const list = routes.get(conn.key);
-  const i = list ? list.indexOf(conn) : -1;
-  if (i < 0) return;
-  list.splice(i, 1);
-  if (list.length === 0) routes.delete(conn.key);
 }
 
 // ─── splices ─────────────────────────────────────────────────────────────
@@ -960,7 +912,7 @@ async function openSplice(caller, calleeKey, ticket) {
     : (splicesTo.get(pair) ?? 0) >= MAX_SPLICES_PER_CALLEE ? "per-ip splices to one key" : null);
   // Asked again after the draw, which may have let another call take the ticket or the place.
   let why = refusal();
-  const calleeTicket = why ? null : toHex(await random(TICKET_LEN));
+  const calleeTicket = why ? null : toHex(await randomBytes(TICKET_LEN));
   why ??= refusal();
   if (!why && !pending.has(calleeTicket)) return new Splice(caller.addr, pair, hex, calleeTicket);
   logRefusal(`! refused call: ${why ?? "ticket in use"}`);
@@ -1001,7 +953,6 @@ class Splice {
   }
 
   expire() {
-    if (this.over) return;
     this.settle();
     const ends = Object.values(this.ends);
     if (!ends.some(Boolean)) this.release();
@@ -1086,14 +1037,13 @@ class SpliceEnd {
 
   async take(chunk, alreadyMetered = false) {
     this.alive = true;
-    // Charged before anything goes on, so a chunk that ends the splice is paid for too.
-    if (!alreadyMetered) this.meter(chunk.length);
     this.out = [];
     this.frames = 0;
     const ok = this.reader.push(chunk);
     const parts = this.out, pong = this.pong;
     this.out = this.pong = null;
-    if (this.frames > 0) this.meter(this.frames * SPLICE_FRAME_COST);
+    // Charged before anything goes on, so a chunk that ends the splice is paid for too.
+    this.meter((alreadyMetered ? 0 : chunk.length) + this.frames * SPLICE_FRAME_COST);
     if (pong && !this.mid) write(this.entry, encodeFrame(0xA, pong));
     try {
       for (let i = 0; i < parts.length; i++) {
@@ -1104,7 +1054,7 @@ class SpliceEnd {
       this.kill();
       return;
     }
-    if (parts.length > 0) this.forward(concatBytes(parts));
+    if (parts.length > 0) this.forward(parts);
     // Only now is the far end's wire where the parse left it. Until then it stays marked
     // mid-frame, since its heartbeat, a pong or a goodbye may be written while the pieces
     // above are unmasked, and must not land inside the frame they belong to.
@@ -1135,10 +1085,10 @@ class SpliceEnd {
 
   /** Write to the far end; a far end holding more than SPLICE_HIGH holds this one until it
    *  is down to SPLICE_LOW, or gives up on both after SPLICE_HOLD_MS of not draining. */
-  forward(bytes) {
+  forward(parts) {
     const far = this.far.entry;
     if (far.closed) return;
-    void linkSend(far.id, bytes).then((backlog) => {
+    void linkSend(far.id, parts).then((backlog) => {
       if (backlog <= SPLICE_HIGH || this.holdTimer !== null || this.entry.closed) return;
       this.hold();
       this.holdTimer = later(SPLICE_HOLD_MS, () => this.kill());
@@ -1149,7 +1099,7 @@ class SpliceEnd {
   waitDrain() {
     later(DRAIN_POLL_MS, () => {
       if (this.holdTimer === null) return;
-      void linkSend(this.far.entry.id, EMPTY).then((backlog) => {
+      void linkSend(this.far.entry.id, []).then((backlog) => {
         if (backlog <= SPLICE_LOW || this.far.entry.closed) this.drained();
         else this.waitDrain();
       });
@@ -1253,10 +1203,10 @@ function start() {
   const ports = stunPort === null ? [] : stunPort === 0 ? [0, 0] : [stunPort, stunPort + 1];
   stunReady = Promise.all(ports.map(async (port) => {
     const r = await host.call(N_UDP_BIND, of(port >> 8, port & 255));
-    const id = readU32(r, 0);
+    const id = readU32BE(r, 0);
     if (id === 0) throw new Error(`relay: STUN cannot bind UDP port ${port}`);
     stunSockets.add(id);
-    return readU16(r, 4);
+    return readU16BE(r, 4);
   }));
   stunReady.catch((e) => log(`! ${e.message}`));
   return stunReady;
@@ -1342,8 +1292,8 @@ async function onBytes(entry, bytes) {
   if (!req.upgrade) {
     // A plain HTTP request: say what this is, and close.
     const body = utf8Encode("seedrelay: connect a WebSocket to ws://<host>:<port>/v1/\n");
-    write(entry, concatBytes([utf8Encode("HTTP/1.1 426 Upgrade Required\r\nContent-Type: text/plain\r\n" +
-      `Content-Length: ${body.length}\r\nConnection: close\r\n\r\n`), body]));
+    write(entry, utf8Encode("HTTP/1.1 426 Upgrade Required\r\nContent-Type: text/plain\r\n" +
+      `Content-Length: ${body.length}\r\nConnection: close\r\n\r\n`), body);
     endSoon(entry);
     return;
   }
@@ -1351,15 +1301,6 @@ async function onBytes(entry, bytes) {
 }
 
 const HEAD_END = [13, 10, 13, 10];
-
-/** `s` from `from` without the spaces and tabs around it, in one pass: a regex anchored
- *  at the end retries from every space, quadratic in a header of them. */
-function trimOws(s, from) {
-  let a = from, b = s.length;
-  while (a < b && (s[a] === " " || s[a] === "\t")) a++;
-  while (b > a && (s[b - 1] === " " || s[b - 1] === "\t")) b--;
-  return s.slice(a, b);
-}
 
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
@@ -1376,7 +1317,7 @@ function parseRequest(text) {
     if (colon <= 0 || /[\0-\x08\n-\x1f\x7f]/.test(line)) return null;
     const name = line.slice(0, colon).toLowerCase();
     if (!TOKEN.test(name)) return null;
-    const value = trimOws(line, colon + 1);
+    const value = line.slice(colon + 1).trim();
     if (!(name in headers)) headers[name] = value;
     else if (name !== "host") headers[name] += ", " + value;
   }
@@ -1481,7 +1422,7 @@ async function upgrade(entry, req, head, addr, waited = false) {
 /** Switch protocols: false when the socket went meanwhile. */
 async function accept(entry, key) {
   let value;
-  try { value = utf8Decode(await host.call(N_WS, concatBytes([of(WS_OP_ACCEPT), utf8Encode(key)]))); }
+  try { value = utf8Decode(await host.call(N_WS, [of(WS_OP_ACCEPT), utf8Encode(key)])); }
   catch { destroy(entry); return false; }
   if (entry.closed) return false;
   write(entry, utf8Encode("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
@@ -1506,17 +1447,6 @@ function closeAll() {
 //
 // `onHost(op envelope)`: the host's raw-link events, its wake and the host's own ops. It is
 // the relay's only entrypoint, so it takes nothing from a peer or an app (seedkernel §12.3).
-
-/** Each event's fields, read in the order the host writes them (seedkernel §12.2). */
-function fields(args) {
-  let at = 0;
-  return {
-    u8: () => args[at++],
-    u32: () => { at += 4; return readU32(args, at - 4); },
-    blob: () => { const n = readU32(args, at); at += 4 + n; return args.subarray(at - n, at); },
-    more: () => at < args.length,
-  };
-}
 
 const ops = {
   wake() { onWake(); },
@@ -1544,7 +1474,7 @@ const ops = {
       for (let at = 0; at + 5 <= b.length;) {
         const n = b[at];
         const ip = b.subarray(at + 1, at + 1 + n);
-        const port = readU16(b, at + 1 + n), len = readU16(b, at + 3 + n);
+        const port = readU16BE(b, at + 1 + n), len = readU16BE(b, at + 3 + n);
         const msg = b.subarray(at + 5 + n, at + 5 + n + len);
         at += 5 + n + len;
         const answer = stun(msg, ip, port);
@@ -1554,9 +1484,9 @@ const ops = {
       }
       if (answers.length === 0) continue;
       const group = concatBytes(answers);
-      groups.push(u32(socket), u32(group.length), group);
+      groups.push(argU32(socket), argU32(group.length), group);
     }
-    if (groups.length > 0) callRetried(N_UDP_SEND, concatBytes(groups));
+    if (groups.length > 0) tellHost(N_UDP_SEND, groups);
   },
   /** `start`: answers the contact secret a relay link presents and then the STUN ports,
    *  `[len u8][secret len][port u16]*`, the secret empty for an open relay. */
@@ -1575,7 +1505,7 @@ const ops = {
    *  still holds, `[count u32]`, so asked again it says when the last is gone. */
   close() {
     closeAll();
-    return u32(conns.size);
+    return argU32(conns.size);
   },
 };
 
@@ -1584,7 +1514,7 @@ function onHost(body) {
   const fn = Object.prototype.hasOwnProperty.call(ops, op) ? ops[op] : null;
   if (!fn) throw new Error("relay: no op '" + op + "'");
   if (op !== "start") start();
-  const out = fn(fields(args));
+  const out = fn(new Reader(args));
   return out instanceof Promise ? out.then((v) => v ?? EMPTY) : out ?? EMPTY;
 }
 

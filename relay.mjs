@@ -122,17 +122,15 @@ function secretOption(value) {
 }
 
 function proxyOption(value) {
-  const ip = normalizeIp(value);
-  if (!ip) throw new Error(`a trusted proxy must be an IP address, not ${JSON.stringify(value)}`);
-  return ip;
+  if (!isIP(value) || value.includes("%")) throw new Error(`a trusted proxy must be an IP address, not ${JSON.stringify(value)}`);
+  return value;
 }
 
 const LOOPBACK_NAMES = ["localhost", "127.0.0.1", "::1"];
 
 /** Whether `host`, as `parseOptions` gives it, is reachable from this machine only. */
 export function isLoopbackHost(host) {
-  const ip = normalizeIp(host);
-  return host === "localhost" || ip === "::1" || /^127\./.test(ip ?? "");
+  return host === "localhost" || host === "::1" || (isIP(host) === 4 && host.startsWith("127."));
 }
 
 // Opaque origins (including file pages and sandboxed iframes) are not allowed by default.
@@ -153,20 +151,6 @@ function unbracket(host) {
 /** A host as a URL or an authority names it: an IPv6 address in brackets. */
 export function bracket(host) {
   return host.includes(":") ? `[${host}]` : host;
-}
-
-/** An IP address in one spelling, as the bundle spells it: IPv4 dotted, IPv4-mapped IPv6
- *  as IPv4, other IPv6 as URL hosts compress it. Null for anything else, scoped IPv6
- *  included. */
-function normalizeIp(value) {
-  const version = value.includes("%") ? 0 : isIP(value);
-  if (version === 0) return null;
-  if (version === 4) return value;
-  const normalized = new URL(`http://[${value}]/`).hostname.slice(1, -1);
-  const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(normalized);
-  if (!mapped) return normalized;
-  const high = parseInt(mapped[1], 16), low = parseInt(mapped[2], 16);
-  return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
 }
 
 // ─── the bundle ──────────────────────────────────────────────────────────

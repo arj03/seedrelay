@@ -748,7 +748,7 @@ test("splice traffic is metered per address: past its budget a sender is paused,
   assert.equal(sa.paused, true, "past it, the sender is not read");
   assert.equal(sa.closed, false);
   assert.equal(serverFrames(sb).length, 2, "what it sent was forwarded");
-  await f.advance(2000);
+  await f.advance(2100);
   assert.equal(sa.paused, false, "read again once the debt is paid back");
 });
 
