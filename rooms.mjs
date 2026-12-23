@@ -15,8 +15,8 @@ const ID_LEN = 32, PK_LEN = 32;
 /** What `send` carries: `[0]` for an ask or `[1]` for an answer, then
  *  `[room id 32][proof 32]` per room, at most a link's 16. */
 const T_ASK = 0x00, T_ANSWER = 0x01, PROOF_LEN = ID_LEN + 32, MAX_ROOMS = 16;
-/** A refused join is asked again this often, and this many times, for a room this node had
- *  a seat in. */
+/** A refused join is asked again this often, and this many times since the node registered or
+ *  was last seated, for a room it had a seat in. */
 const REJOIN_WAIT_MS = 5000, REJOIN_TRIES = 12;
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const fromHex = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
@@ -98,7 +98,7 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
   const mates = new Map();   // room id to the keys both heard and proven
   const linked = new Set();  // the keys the transport says are linked
   const sent = new Map();    // linked key to the room ids asked of it on this link
-  const retries = new Map(); // room id to how often a refused join is asked again, once seated
+  const retries = new Map(); // room id, once seated, to a refused join's tries `left` and the next one's `timer`
   const ask = (id) => {
     if (!heard.has(id)) for (const m of [heard, proven, mates]) m.set(id, new Set());
     return tell(message(T_JOIN, id));
@@ -106,9 +106,15 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
   /** Ask for a room no caller waits on; one the relay is not told of is asked at the next
    *  `registered`. */
   const askAgain = async (id) => { try { await ask(id); } catch { /* the node is closing, say */ } };
+  /** A room's tries start over, and none is due. */
+  const freshTries = (id) => {
+    clearTimeout(retries.get(id)?.timer);
+    retries.set(id, { left: REJOIN_TRIES, timer: undefined });
+  };
   let registered = false;
   const forget = (id) => {
     const keys = heard.get(id), were = mates.get(id);
+    clearTimeout(retries.get(id)?.timer);
     for (const m of [heard, proven, mates, retries]) m.delete(id);
     for (const key of were ?? []) onMate(wanted.get(id), key, false);
     for (const key of keys ?? []) onMember(wanted.get(id), key, false);
@@ -169,7 +175,10 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
      *  peer, or `[1]` and what the relay told the node. */
     status(s) {
       if (s[0] === 0) {
-        if (s[1] === 1 && !registered) for (const id of wanted.keys()) void askAgain(id);
+        if (s[1] === 1 && !registered) {
+          for (const id of retries.keys()) freshTries(id);
+          for (const id of wanted.keys()) void askAgain(id);
+        }
         registered = s[1] === 1;
         linked.clear();
         for (let off = 2; off + PK_LEN + 1 <= s.length; off += PK_LEN + 1) linked.add(hex(s.subarray(off, off + PK_LEN)));
@@ -188,7 +197,7 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
         for (let off = ID_LEN; off < body.length; off += PK_LEN) named.push(hex(body.subarray(off, off + PK_LEN)));
         const gone = (key) => { settle(id, key); onMember(wanted.get(id), key, false); };
         if (type === T_MEMBERS) {
-          retries.set(id, REJOIN_TRIES);
+          freshTries(id);
           // The room as it stands: a key heard before a redial that is not in it has left.
           const there = new Set(named);
           for (const key of [...keys]) if (!there.has(key) && keys.delete(key)) gone(key);
@@ -204,11 +213,12 @@ export function roomClient({ me, tell, send, onMember, onMate = () => {}, onRefu
           prove(key);
         }
       } else if (type === T_REFUSED && body.length === ID_LEN) {
-        const id = hex(body), name = wanted.get(id), left = retries.get(id) ?? 0;
+        const id = hex(body), name = wanted.get(id), tries = retries.get(id);
         if (!heard.has(id)) return;
-        if (left > 0) {
-          retries.set(id, left - 1);
-          setTimeout(() => { if (wanted.has(id)) void askAgain(id); }, REJOIN_WAIT_MS);
+        if (tries?.left > 0) {
+          tries.left--;
+          clearTimeout(tries.timer);
+          tries.timer = setTimeout(() => void askAgain(id), REJOIN_WAIT_MS);
           return;
         }
         forget(id);

@@ -621,7 +621,11 @@ const charges = new Map();
  *  dropped. A splice pauses its sender long before (`SpliceEnd.forward`). */
 function write(entry, bytes) {
   if (entry.closed) return;
-  void linkSend(entry.id, bytes).then((backlog) => { if (backlog > MAX_SOCKET_BACKLOG) destroy(entry); });
+  void linkSend(entry.id, bytes).then((backlog) => {
+    if (backlog <= MAX_SOCKET_BACKLOG || entry.closed) return;
+    logRefusal("! dropped: backlog");
+    destroy(entry);
+  });
 }
 
 /** A socket is done: tell the host, and forget it. It keeps its place under the caps
@@ -668,9 +672,10 @@ const addressOf = (ip) => addressKey(ip, limits.ipv6Prefix);
 //
 // A registered relay link holds a seat in each room it joined, up to MAX_ROOMS_PER_CONN
 // at once. A room's members are the distinct keys seated in it, so a key on two sockets
-// is one member. A joiner is never turned away for what announcing it costs: an address
-// joins rooms at the registration rate, after a burst of JOIN_BURST, which bounds how
-// often it can make a room announce however it leaves and joins again.
+// is one member and counts once under the room's caps. A joiner is never turned away for
+// what announcing it costs: an address joins rooms at the registration rate, after a burst
+// of JOIN_BURST, which bounds how often it can make a room announce however it leaves and
+// joins again.
 const MAX_ROOMS_PER_CONN = 16;
 // Two sockets' worth of rooms at once, so an app redialing a relay joins all of its
 // rooms again, and a second tab too.
@@ -684,12 +689,13 @@ class Room {
     this.conns = new Set();    // the relay links seated here
   }
 
-  seats(addr) {
-    let n = 0;
+  /** How many keys are seated here, or only those seated from `addr`. */
+  members(addr = null) {
+    const keys = new Set();
     for (const c of this.conns) {
-      if (c.addr === addr) n++;
+      if (addr === null || c.addr === addr) keys.add(c.key);
     }
-    return n;
+    return keys.size;
   }
 
   holds(key) {
@@ -778,7 +784,7 @@ class ControlConn {
    *  past its budget is cut. */
   async onData(chunk) {
     if (this.entry.closed || this.closing) return;
-    if (!this.bytes.spend(chunk.length)) { destroy(this.entry); return; }
+    if (!this.bytes.spend(chunk.length)) { this.drop("byte rate"); return; }
     const ok = this.reader.push(chunk);
     for (const m of this.messages.splice(0)) {
       if (this.entry.closed || !(await this.onMessage(m))) return;
@@ -788,7 +794,7 @@ class ControlConn {
 
   counted() {
     if (this.frames.spend(1)) return true;
-    destroy(this.entry);
+    this.drop("frame rate");
     return false;
   }
 
@@ -856,8 +862,8 @@ class ControlConn {
     const refusal = joins && !joins.get(this.addr).spend(1) ? "join rate"
       : this.rooms.size >= MAX_ROOMS_PER_CONN ? "rooms per socket"
       : !room && rooms.size >= limits.maxRooms ? `room table full (${rooms.size} rooms)`
-      : room && newcomer && room.conns.size >= limits.maxPerRoom ? "room full"
-      : room && newcomer && room.seats(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap" : null;
+      : room && newcomer && room.members() >= limits.maxPerRoom ? "room full"
+      : room && newcomer && room.members(this.addr) >= limits.maxPerRoomIp ? "per-ip room cap" : null;
     if (refusal) {
       logRefusal(`! refused join: ${refusal}`);
       this.tellRooms(T_REFUSED, idBytes);
@@ -865,8 +871,8 @@ class ControlConn {
     }
     if (!room) rooms.set(id, room = new Room(id));
     this.rooms.set(id, room);
-    log(`+ member (${room.conns.size + 1} in room, ${rooms.size} rooms)`);
     room.join(this);
+    log(`+ member (${room.members()} in room, ${rooms.size} rooms)`);
   }
 
   leave(id) {
@@ -874,7 +880,7 @@ class ControlConn {
     if (!room) return;
     this.rooms.delete(id);
     room.leave(this);
-    log(`- member (${room.conns.size} in room, ${rooms.size} rooms)`);
+    log(`- member (${room.members()} in room, ${rooms.size} rooms)`);
   }
 
   async call(to, ticket) {
@@ -946,16 +952,19 @@ const callsFrom = new Map();  // caller address to its calls waiting
 const splicesTo = new Map();  // caller address and callee key to their splices, waiting or joined
 let spliceSockets = 0;        // upgraded splice sockets, against their SPLICE_SHARE
 
+/** The splice of a call from `caller` under `ticket`, or null when it is refused. */
 async function openSplice(caller, calleeKey, ticket) {
   const hex = toHex(ticket), pair = `${caller.addr} ${calleeKey}`;
-  if (pending.has(hex) || (callsFrom.get(caller.addr) ?? 0) >= limits.maxPerRoom ||
-      (splicesTo.get(pair) ?? 0) >= MAX_SPLICES_PER_CALLEE) return null;
-  const calleeTicket = toHex(await random(TICKET_LEN));
-  // The draw may have let another call take the ticket, or a concurrent call its place.
-  if (pending.has(hex) || pending.has(calleeTicket) ||
-      (callsFrom.get(caller.addr) ?? 0) >= limits.maxPerRoom ||
-      (splicesTo.get(pair) ?? 0) >= MAX_SPLICES_PER_CALLEE) return null;
-  return new Splice(caller.addr, pair, hex, calleeTicket);
+  const refusal = () => (pending.has(hex) ? "ticket in use"
+    : (callsFrom.get(caller.addr) ?? 0) >= limits.maxPerRoom ? "per-ip calls waiting"
+    : (splicesTo.get(pair) ?? 0) >= MAX_SPLICES_PER_CALLEE ? "per-ip splices to one key" : null);
+  // Asked again after the draw, which may have let another call take the ticket or the place.
+  let why = refusal();
+  const calleeTicket = why ? null : toHex(await random(TICKET_LEN));
+  why ??= refusal();
+  if (!why && !pending.has(calleeTicket)) return new Splice(caller.addr, pair, hex, calleeTicket);
+  logRefusal(`! refused call: ${why ?? "ticket in use"}`);
+  return null;
 }
 
 class Splice {
@@ -1181,12 +1190,14 @@ class SpliceEnd {
   }
 
   /** Pinged only while joined, between frames, and not paused: a paused socket cannot read
-   *  the pong, so reaping it as silent would cut a healthy transfer. */
+   *  the pong, so reaping it as silent would cut a healthy transfer. Inside a frame of the
+   *  far end's it goes by what this end sends, if that is a frame it has yet to finish: two
+   *  ends gone in the middle of a frame each would otherwise keep each other here for good. */
   beat() {
-    if (!this.linked || this.mid || this.holds > 0) return;
+    if (!this.linked || this.holds > 0 || (this.mid && !this.reader.inData)) return;
     if (!this.alive) { destroy(this.entry); return; }
     this.alive = false;
-    write(this.entry, PING);
+    if (!this.mid) write(this.entry, PING);
   }
 
   /** Say goodbye (`closeAll`). */
@@ -1276,7 +1287,8 @@ function opened(id, remote) {
   const ip = normalizeIp(remote) ?? "unknown", addr = proxies.has(ip) ? null : addressOf(ip);
   const entry = { id, ip, account: null, connected: addr, timer: null, conn: null, head: [], headLen: 0, headEnd: 0, closed: false };
   // The rate is spent first, so a socket refused for the address's share pays too.
-  const refusal = conns.size >= limits.maxConns ? "relay full"
+  const refusal = closing ? "relay closing"
+    : conns.size >= limits.maxConns ? "relay full"
     : addr === null ? null
     : !connects.get(addr).spend(1) ? "connect rate"
     : !bill(entry, addr) ? "per-ip cap" : null;
@@ -1478,10 +1490,13 @@ async function accept(entry, key) {
   return true;
 }
 
+/** Whether the relay is going away: it takes no new socket, which would go with it unsaid. */
+let closing = false;
 /** Tell every socket the relay is restarting (close code 1012) and end it, and drop those
  *  still mid-handshake. Every goodbye is written first, since ending one end of a splice
  *  ends the other. */
 function closeAll() {
+  closing = true;
   const all = [...conns.values()].filter((entry) => !entry.closed);
   for (const entry of all) entry.conn?.shutdown(CLOSE_RESTART);
   for (const entry of all) shut(entry, entry.conn !== null);
@@ -1556,8 +1571,12 @@ const ops = {
     if (r.more()) throw new Error("relay: contact sets no secret; the config's secrets do");
     return urlSecret();
   },
-  /** Tell every socket the relay is restarting. */
-  close() { closeAll(); },
+  /** Tell every socket the relay is restarting, and take no more. Answers how many the host
+   *  still holds, `[count u32]`, so asked again it says when the last is gone. */
+  close() {
+    closeAll();
+    return u32(conns.size);
+  },
 };
 
 function onHost(body) {

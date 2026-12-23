@@ -7,8 +7,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:https";
-import { createServer } from "node:net";
+import { connect as tcpConnect, createServer } from "node:net";
 import { tmpdir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
 import { connect } from "node:tls";
 import { fileURLToPath } from "node:url";
@@ -34,7 +35,7 @@ function selfSigned() {
     cert: `-----BEGIN CERTIFICATE-----\n${cert.toString("base64").replace(/.{64}/g, "$&\n")}\n-----END CERTIFICATE-----\n` };
 }
 
-let dir, front, port, relay;
+let dir, front, port, relay, output = "";
 const seen = [];  // what each connection to the stand-in relay sent it
 
 before(async () => {
@@ -59,7 +60,6 @@ before(async () => {
   await once(relay, "listening");
   front = spawn(process.execPath, [FRONT, "--cert", join(dir, "cert.pem"), "--key", join(dir, "key.pem"), "--root", join(dir, "root"),
     "--host", "127.0.0.1", "--port", "0", "--relay", `127.0.0.1:${relay.address().port}`], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
-  let output = "";
   front.stdout.on("data", (d) => { output += d; });
   await waitFor(() => /listening on https:.*:(\d+)\//.test(output), 10_000);
   port = Number(/listening on https:.*:(\d+)\//.exec(output)[1]);
@@ -75,8 +75,8 @@ after(async () => {
 });
 
 /** The answer to a request for `path`, which goes out as it is spelled. */
-async function get(path, { method = "GET", headers = {} } = {}) {
-  const req = request({ host: "127.0.0.1", port, path, method, headers, rejectUnauthorized: false, agent: false }).end();
+async function get(path, { method = "GET", headers = {}, localAddress } = {}) {
+  const req = request({ host: "127.0.0.1", port, path, method, headers, localAddress, rejectUnauthorized: false, agent: false }).end();
   const [res] = await once(req, "response");
   let body = "";
   for await (const chunk of res) body += chunk;
@@ -127,11 +127,58 @@ test("an upgrade under /v1/ goes to the relay as it came, but for the visitor's 
   await waitFor(() => s.got.endsWith("\r\n\r\nframes"));
 });
 
+test("one address holds at most 80 sockets, whatever they are for, and gets each back once it closes", async (t) => {
+  // Every other one is an upgrade the relay has answered; the rest never say a word.
+  const open = async (i) => {
+    if (i % 2 === 0) {
+      const s = await raw(t, upgrade("/v1/"));
+      await waitFor(() => s.got.includes("101 Switching Protocols"));
+      return s;
+    }
+    const s = tcpConnect(port, "127.0.0.1").on("error", () => {}).resume();
+    t.after(() => s.destroy());
+    await once(s, "connect");
+    return s;
+  };
+  const fill = async () => {
+    const opened = await Promise.allSettled(Array.from({ length: 80 }, (_, i) => open(i)));
+    const socks = opened.filter((o) => o.status === "fulfilled").map((o) => o.value);
+    try {
+      const extra = await open(1);
+      await waitFor(() => extra.closed);
+      assert.equal(socks.filter((s) => !s.closed).length, 80, "the 81st is refused, and no other");
+      // macOS has no second loopback address.
+      if (process.platform !== "darwin") assert.equal((await get("/", { localAddress: "127.0.0.2" })).status, 200, "another address is served");
+    } finally {
+      for (const s of socks) s.destroy();
+    }
+  };
+  await fill();
+  // The front hears that they are gone a moment later.
+  for (let tries = 1; ; tries++) {
+    try { await fill(); break; } catch (err) { if (tries === 20) throw err; }
+    await sleep(50);
+  }
+  assert.equal(output.split("! refused connection: per-ip cap").length - 1, 1, "said once a minute");
+});
+
 test("an upgrade elsewhere never reaches the relay", async (t) => {
   seen.length = 0;
   const s = await raw(t, upgrade("/"));
   await waitFor(() => s.closed);
   assert.deepEqual([s.got, seen.length], ["", 0]);
+});
+
+test("a client that never finishes its handshake or its headers is dropped after ten seconds", { timeout: 30_000 }, async (t) => {
+  const start = Date.now(), took = {};
+  const silent = { "no handshake": tcpConnect(port, "127.0.0.1"),
+    "no request": connect({ host: "127.0.0.1", port, rejectUnauthorized: false }), "half a request": await raw(t, "GET / HTTP/1.1\r\n") };
+  for (const [name, s] of Object.entries(silent)) {
+    t.after(() => s.destroy());
+    s.on("error", () => {}).on("close", () => { took[name] = Date.now() - start; }).resume();
+  }
+  await waitFor(() => Object.keys(took).length === 3, 20_000);
+  for (const [name, ms] of Object.entries(took)) assert.ok(ms > 9000 && ms < 15_000, `${name}: ${ms} ms`);
 });
 
 test("a front missing what it needs does not start", () => {

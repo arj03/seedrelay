@@ -18,8 +18,9 @@
 // The relay sees this front as its client, so it needs the address this front dials it
 // from (127.0.0.1) in trustedProxies to read the visitor's own from X-Forwarded-For, and
 // https://NAME:PORT in allowOrigins for the page (on Node: --trusted-proxy and
-// --allow-origin). It holds at most 256 sockets, and gives a client 10 seconds for its
-// headers and 60 for its request.
+// --allow-origin). It holds at most 256 sockets, 80 of them from one address (an IPv6 one
+// counts by its /64, as on the relay), and gives a client 10 seconds for its TLS handshake,
+// 10 for its headers and 60 for its request.
 //
 // The certificate is read once: restart the front after it renews. It is read, and the
 // port bound, before the front drops to --user, so --root must be readable by that user.
@@ -79,12 +80,17 @@ const TYPES = {
 
 // How long a socket this front ended is given to close before it is destroyed.
 const END_WAIT_MS = 10_000;
-// Sockets at once, and how long a client may take over its headers and its request, so
-// clients that never finish cannot hold the front's sockets: the relay only sees them once
-// their headers are in.
+// Sockets at once, and how long a client may take over its TLS handshake, its headers and
+// its request, so clients that never finish cannot hold the front's sockets: the relay only
+// sees them once their headers are in. Node looks for late requests only every
+// CHECK_INTERVAL_MS, 30 seconds unless told, and gives a handshake two minutes.
 const MAX_CONNS = 256;
+// The relay's default maxPerIp, and what a browser opens for the page.
+const MAX_PER_ADDRESS = 72 + 8;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
 const HEADERS_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 60_000;
+const CHECK_INTERVAL_MS = 1000;
 
 /** End a socket so what is queued for it still goes out, and give up on its far end
  *  after END_WAIT_MS. */
@@ -129,7 +135,9 @@ function dropPrivileges() {
   }
 }
 
-const server = createServer(tls, async (req, res) => {
+const timeouts = { handshakeTimeout: HANDSHAKE_TIMEOUT_MS, headersTimeout: HEADERS_TIMEOUT_MS,
+  requestTimeout: REQUEST_TIMEOUT_MS, connectionsCheckingInterval: CHECK_INTERVAL_MS };
+const server = createServer({ ...tls, ...timeouts }, async (req, res) => {
   const answer = (status) => { res.writeHead(status, { "Content-Length": 0 }); res.end(); };
   if (req.method !== "GET" && req.method !== "HEAD") { answer(405); return; }
   let path;
@@ -162,8 +170,35 @@ const server = createServer(tls, async (req, res) => {
 });
 
 server.maxConnections = MAX_CONNS;
-server.headersTimeout = HEADERS_TIMEOUT_MS;
-server.requestTimeout = REQUEST_TIMEOUT_MS;
+
+/** The client an address counts as: an IPv4 address itself, an IPv6 one its /64. */
+function clientOf(address) {
+  const v4 = /^(?:::ffff:)?(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (v4) return v4[1];
+  const [head, tail] = address.split("%")[0].split("::").map((half) => half.split(":").filter(Boolean));
+  const groups = tail ? [...head, ...new Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
+  return groups.slice(0, 4).join(":") + "::/64";
+}
+
+// Counted from the TCP connection, before the handshake, until the socket is gone.
+const held = new Map(); // client to its sockets
+let toldAt = -Infinity;
+server.on("connection", (sock) => {
+  const client = clientOf(sock.remoteAddress ?? ""), n = held.get(client) ?? 0;
+  if (n >= MAX_PER_ADDRESS) {
+    sock.destroy();
+    // Any client can cause this, so it is said once a minute.
+    if (performance.now() - toldAt < 60_000) return;
+    toldAt = performance.now();
+    console.log("! refused connection: per-ip cap");
+    return;
+  }
+  held.set(client, n + 1);
+  sock.once("close", () => {
+    const left = held.get(client) - 1;
+    if (left > 0) held.set(client, left); else held.delete(client);
+  });
+});
 
 // The upgrade request goes to the relay as it came, but for X-Forwarded-For. The relay
 // answers it, refusals too.

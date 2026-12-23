@@ -556,6 +556,7 @@ test("calls are charged to the caller's address: a room's worth waiting, eight s
   for (let i = 0; i < 9; i++) await a.send(call(b.id.pk, randomBytes(16)));
   assert.equal(rings(), 8);
   assert.equal(typed(a).at(-1)[0], 0x06, "a ninth call to one key from one address is unreachable");
+  assert.deepEqual(f.logs, ["! refused call: per-ip splices to one key"]);
   await (await f.member({}, identity(), "192.0.2.7")).send(call(b.id.pk, randomBytes(16)));
   assert.equal(rings(), 9, "another address still gets through");
 
@@ -573,6 +574,7 @@ test("calls are charged to the caller's address: a room's worth waiting, eight s
   await m.send(call(k.id.pk, randomBytes(16)));
   await e.send(call(m.id.pk, randomBytes(16)));
   assert.equal(typed(e).at(-1)[0], 0x06, "the address has a room's worth of calls waiting, over all its sockets");
+  assert.deepEqual(h.logs, ["! refused call: per-ip calls waiting"]);
   await h.advance(10_000);
   await e.send(call(m.id.pk, randomBytes(16)));
   assert.equal(typed(m).at(-1)[0], 0x05, "calls that expired are given back");
@@ -727,6 +729,17 @@ test("a key seated in a full room gets its seat again on a new link, and no othe
   }
 });
 
+test("a key takes one seat however many links it has in the room", async () => {
+  for (const cap of ["--max-per-room", "--max-per-room-ip"]) {
+    const f = await fixture([cap, "3"]), a = await f.roomMember(), b = await f.roomMember();
+    for (let i = 0; i < 3; i++) await f.roomMember({}, b.id);
+    const c = await f.roomMember();
+    assert.deepEqual([...typed(c).at(-1)], [...roomFrame(0x02, "room", a.id.pk, b.id.pk)], `${cap}: b's links leave the third seat free`);
+    assert.match(f.logs.at(-1), /^\+ member \(3 in room, 1 rooms\)$/);
+    assert.deepEqual(typed(await f.roomMember()).at(-1), roomFrame(0x07, "room"), cap);
+  }
+});
+
 test("splice traffic is metered per address: past its budget a sender is paused, not cut", async () => {
   const f = await fixture(["--splice-rate", "1"]), [sa, sb] = await f.splice(await f.member(), await f.member());
   await sa.data(frame(2, randomBytes(1024)));
@@ -854,6 +867,7 @@ test("pong, announcement and heartbeat writes respect the backlog cap", async ()
     if (kind === "heartbeat") await f.beat();
     if (kind === "announcement") await f.roomMember();
     assert.equal(s.destroyed, true, kind);
+    assert.equal(f.logs.filter((line) => line === "! dropped: backlog").length, 1, kind);
   }
   const f = await fixture(), s = await f.join();
   await s.data(frame(9, Buffer.from("ping")));
@@ -879,6 +893,31 @@ test("the heartbeat reaps a socket that missed a pong, and pings a splice only b
   assert.equal(b.destroyed, true, "silent");
   assert.equal(sa.closed, false, "a splice end that sent something is alive");
   assert.equal(serverFrames(sa).filter((x) => x.opcode === 9).length, pings, "not pinged inside a frame");
+});
+
+test("a splice whose ends both went inside a frame is reaped, and one still sending its frames is not", async () => {
+  const f = await fixture(), a = await f.member(), b = await f.member();
+  const [sa, sb] = await f.splice(a, b), long = frame(2, randomBytes(1000));
+  const beat = async () => {
+    for (const s of [a, b]) await s.data(frame(10));
+    await f.beat();
+  };
+  let at = 0;
+  const more = async (...ends) => {
+    for (const s of ends) await s.data(long.subarray(at, at + 100));
+    at += 100;
+  };
+  const before = [sa, sb].map((s) => s.writes.length);
+  await more(sa, sb);
+  for (let i = 0; i < 4; i++) { await beat(); await more(sa, sb); }
+  assert.deepEqual([sa.closed, sb.closed], [false, false], "slow is not silent");
+  // 500 bytes of the client's frame, less its eight of header, under the server's four.
+  assert.deepEqual([sa, sb].map((s, i) => Buffer.concat(s.writes.slice(before[i])).length), [496, 496], "and no ping lands inside a frame");
+  await beat();
+  await beat();
+  assert.deepEqual([sa.closed, sb.closed], [true, true], "nothing more came of either frame for a heartbeat");
+  const [sc] = await f.splice(a, b);
+  assert.equal(sc.closed, false);
 });
 
 test("null Origin is rejected by default and requires explicit opt-in", async () => {
@@ -982,6 +1021,7 @@ test("frame and input byte floods disconnect their sender", async () => {
   const large = await f.join();
   await large.data(Buffer.alloc(600 * 1024));
   assert.equal(large.destroyed, true, "bytes are charged before they are parsed");
+  assert.deepEqual(f.logs, ["! dropped: frame rate", "! dropped: byte rate"]);
 });
 
 test("an address opens control sockets at the registration rate", async () => {
@@ -1045,6 +1085,19 @@ test("closing the relay tells every socket it is restarting", async () => {
     assert.equal(frames.slice(frames.findIndex((x) => x.opcode === 8) + 1).length, 0, "nothing follows the close frame");
   }
   assert.equal(handshaking.destroyed, true, "a socket still mid-handshake is dropped");
+});
+
+test("a closing relay takes no new socket, and says how many are still to go", async () => {
+  const f = await fixture(), a = await f.member();
+  await f.member();
+  a.halfOpen = true;
+  const left = async () => Buffer.from(await f.relay.call("close")).readUInt32BE(0);
+  assert.equal(await left(), 2);
+  assert.equal(await left(), 1, "one whose client keeps its side open is not gone");
+  assert.equal((await f.tcp()).destroyed, true);
+  assert.equal(f.logs.at(-1), "! refused connection: relay closing");
+  await a.finish();
+  assert.equal(await left(), 0);
 });
 
 test("room ids, keys and request headers never appear in event logs", async () => {

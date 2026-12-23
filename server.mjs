@@ -10,10 +10,10 @@
 //   --allow-origin ORIGIN  allow this Origin (repeatable; replaces the localhost defaults)
 //   --max-conns N          total concurrent sockets        (env RELAY_MAX_CONNS)
 //   --max-rooms N          total concurrent rooms          (env RELAY_MAX_ROOMS)
-//   --max-per-room N       registered sockets per room, at most 1024
+//   --max-per-room N       keys seated per room, at most 1024
 //                                                          (env RELAY_MAX_PER_ROOM)
 //   --max-per-ip N         sockets per client address      (env RELAY_MAX_PER_IP)
-//   --max-per-room-ip N    sockets per address in one room (env RELAY_MAX_PER_ROOM_IP)
+//   --max-per-room-ip N    keys per address in one room    (env RELAY_MAX_PER_ROOM_IP)
 //   --ipv6-prefix N        IPv6 bits that name one client  (env RELAY_IPV6_PREFIX)
 //   --register-rate N      sockets an address registers, and rooms it joins, per second,
 //                          0=unmetered                     (env RELAY_REGISTER_RATE)

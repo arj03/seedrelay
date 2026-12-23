@@ -29,9 +29,9 @@ import { deriveNodeKey } from "seedkernel-wasm/subkeys";
 export const DEFAULT_LIMITS = Object.freeze({
   maxConns: 2048,      // sockets across the relay, including those still awaiting upgrade
   maxRooms: 512,       // rooms
-  maxPerRoom: 32,      // registered sockets in one room
+  maxPerRoom: 32,      // keys seated in one room
   maxPerIp: 72,        // sockets charged to one client address
-  maxPerRoomIp: 16,    // registered sockets one address holds in one room
+  maxPerRoomIp: 16,    // keys one address seats in one room
   ipv6Prefix: 64,      // the bits of an IPv6 address that name one client
   registerRate: 4,     // sockets an address registers, and rooms it joins, per second; 0 = unmetered
   spliceRate: 1024,    // KiB/s an address sends through splices, 0 = unmetered
@@ -200,8 +200,10 @@ function relayIdentity(sodium, path) {
 }
 
 /** Run the relay on a seedkernel node in this process, listening on `options.host` and
- *  `options.port`. Answers the port it bound, the STUN ports, its key (hex), and `close`, which tells every socket the relay is restarting and then stops
- *  the node. Each of the relay's log lines goes to `log`. */
+ *  `options.port`. Answers the port it bound, the STUN ports, its key (hex), and `close`,
+ *  which tells every socket the relay is restarting and stops the node once they are gone,
+ *  or after `graceMs`. A node redials a second after it lost its relay at the soonest, so one
+ *  restarted at once is there by then. Each of the relay's log lines goes to `log`. */
 export async function startRelay(options, log = (line) => console.log(line)) {
   const sodium = await loadCrypto();
   const identity = relayIdentity(sodium, options.key ?? null);
@@ -232,8 +234,9 @@ export async function startRelay(options, log = (line) => console.log(line)) {
        *  out for an open relay. */
       url: (authority) => `ws://${key}${secret ? "." + secret : ""}@${authority}`,
       async close(graceMs = 2000) {
-        await shell.call(RELAY_SERVICE, new OpArgs("close").build());
-        await new Promise((r) => setTimeout(r, graceMs).unref());
+        const until = Date.now() + graceMs;
+        const left = async () => Buffer.from(await shell.call(RELAY_SERVICE, new OpArgs("close").build())).readUInt32BE(0);
+        while (await left() > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
         shell.close();
       },
     };

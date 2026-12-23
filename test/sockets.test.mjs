@@ -10,6 +10,7 @@ import { bootShell } from "seedkernel-wasm/shell-core";
 import { nodeChannels } from "seedkernel-wasm/shell-node";
 import { transportBundleBytes } from "seedkernel-wasm/transport-bundle";
 import { OpArgs } from "seedkernel-wasm/op-frame";
+import { parseOptions, startRelay as runRelay } from "../relay.mjs";
 import { roomClient } from "../rooms.mjs";
 import { sodium } from "./channel.mjs";
 import { binding, mapped, waitFor } from "./util.mjs";
@@ -111,4 +112,24 @@ test("real sockets: --key keeps the relay's identity, and so its URL, across sta
   const fresh = await startRelay(t);
   assert.notEqual(fresh.url.slice(5, 69), first.url.slice(5, 69));
   assert.match(fresh.output, /new this run/);
+});
+
+test("real sockets: a relay closes as soon as its nodes have gone, and one restarted has them back at their first redial", { timeout: 30000 }, async (t) => {
+  const key = fileURLToPath(new URL(`../.test-restart-${process.pid}.key`, import.meta.url));
+  t.after(async () => (await import("node:fs")).rmSync(key, { force: true }));
+  const run = (port) => runRelay(parseOptions([String(port), "--stun", "off", "--key", key]), () => {});
+  const first = await run(0), url = first.url(`127.0.0.1:${first.port}`);
+  const nodes = [await node(t), await node(t)];
+  for (const n of nodes) {
+    assert.equal(await n.relay(url), 1);
+    n.states = [];
+    n.onStatus = (s) => { if (s[0] === 0 && s[1] !== n.states.at(-1)) n.states.push(s[1]); };
+  }
+  const start = Date.now();
+  await first.close();
+  assert.ok(Date.now() - start < 900, "gone before the first node redials");
+  const second = await run(first.port);
+  t.after(() => second.close());
+  await waitFor(() => nodes.every((n) => n.states.at(-1) === 1), 10_000);
+  for (const n of nodes) assert.deepEqual(n.states, [2, 1], "lost once, and registered on the new relay");
 });

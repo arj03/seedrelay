@@ -52,7 +52,7 @@ Pass a JSON file with `--transport-config relay.json`. Every key is optional.
 
 | Limit | Default | Meaning |
 | --- | --- | --- |
-| `maxConns` | `2048` | Sockets across the relay; splices may take 7/8 of them. |
+| `maxConns` | `2048` | Sockets across the relay; splices may take 7/8 of them. seedkernel holds at most 4096. |
 | `maxRooms` | `512` | Rooms. |
 | `maxPerRoom` | `32` | Members per room, at most 1024. |
 | `maxPerIp` | `72` | Sockets charged to one client address, including both ends of its splices. |

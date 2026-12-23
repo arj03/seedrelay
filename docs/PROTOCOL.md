@@ -47,9 +47,9 @@ A tell carries rooms, which the node's transport passes to and from the app unre
 - **Rooms.** A link joins up to 16 rooms by id. `rooms.mjs` makes the id as SHA-256 of
   `"seedrelay-room-v1\0" ‖ name`, so the relay never learns names. A join gets the
   room's other keys in one `members` message, then `joined` and `left` as keys come and
-  go; two links with one key are one member, so a node that redials is never short of a seat
-  its old link still holds. A join with no seat is `refused`, and the link stays registered.
-  A room exists while anyone is in it.
+  go; two links with one key are one member in one seat, so a node that redials is never
+  short of a seat its old link still holds. A join with no seat is `refused`, and the link
+  stays registered. A room exists while anyone is in it.
 - **Calls.** `call` sends `incoming` to the callee's link only, with a ticket of the
   relay's own, or answers `unreachable` when the key isn't registered, is the caller's own,
   the ticket is in use, or the caller has too many calls waiting. Each end then opens
@@ -141,7 +141,7 @@ and its smallest key, which calls the rest, is charged 2(N−1) + 1 against its 
 defaults fit one such room of 32 (992 of the 1,792 splice sockets, and 63 of an address's
 72). Pairs that move to WebRTC cost nothing, so most rooms need far less. A relay hosting
 several large rooms of native nodes behind NAT should raise `maxConns` with the process's
-file limit.
+file limit. seedkernel holds at most 4096 sockets, whatever `maxConns` says.
 
 Every socket is served by the one realm the bundle runs in. On a laptop's loopback the
 native binary carried one splice at 143 MB/s, far above the per-address meter. Past what

@@ -189,6 +189,41 @@ test("the room client asks again for a minute for a room it had a seat in, and l
   assert.deepEqual([refused, gone], [["full", "held"], ["held"]], "then the room is left");
 });
 
+test("the room client asks for a refused room one try at a time, a minute from the last time it registered", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const refused = [];
+  let asked = 0;
+  const c = roomClient({ tell: async () => { asked++; return true; }, onRefused: (room) => refused.push(room), onMember: () => {} });
+  const relay = (state) => c.status(Buffer.of(0, state));
+  relay(1);
+  await c.join("room");
+  await told(c, 0x02, "room");
+  // The relay restarts, and again twice while a refused join waits to be asked again.
+  for (let i = 0; i < 3; i++) {
+    relay(2); relay(1);
+    await told(c, 0x07, "room");
+    t.mock.timers.tick(3000);
+  }
+  t.mock.timers.tick(2000);
+  asked = 0;
+  for (let i = 1; i < 12; i++) {
+    await told(c, 0x07, "room");
+    t.mock.timers.tick(5000);
+    assert.equal(asked, i, "one try each five seconds");
+  }
+  assert.deepEqual(refused, []);
+  await told(c, 0x07, "room");
+  assert.deepEqual(refused, ["room"], "then the room is left");
+
+  await c.join("other");
+  await told(c, 0x02, "other");
+  await told(c, 0x07, "other");
+  await c.leave("other");
+  asked = 0;
+  t.mock.timers.tick(5000);
+  assert.equal(asked, 0, "a room left is not asked for");
+});
+
 test("the room client outlives a transport that fails a tell or a send no caller waits on", async (t) => {
   const failed = [], peer = randomBytes(32).toString("hex");
   const onFailure = (err) => failed.push(err.message);
